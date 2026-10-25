@@ -50,6 +50,7 @@ call "C:\Users\john\Desktop\experiments\simmer\simmer.bat" ^
 | `--frames START [END]` | Cook this range, or one frame (a hero frame), instead of the range each cache node carries. A hero frame goes into the render version already started. Replaces `f1`/`f2`, expressions included. |
 | `--set PARM=VALUE` | Write a parameter before cooking, e.g. `--set "/obj/geo1/cache/version=8"`. Repeatable. Replaces an expression when it finds one, and says so. Quote it: `cmd` splits an unquoted argument at the `=`. |
 | `--step N` | Every Nth frame of the range (sets `f3`). A render only fills the frames that are missing, so `--step 2` then `--step 1` renders the odd frames, then only the even ones. |
+| `--interleave N` | Render N frames of each render ROP in turn, so all layers grow together (`1` = one frame of each). Default `0`: each ROP end to end. Each turn starts husk again, a few seconds per call. |
 | `--dry-run` | Print the resolved targets and what is already on disk. Cook nothing. |
 | `--allow-existing` | Cook even when a target already has files on disk. Without it simmer refuses (exit 2), so a finished cache is never replaced by accident. Needed to resume a run. |
 | `--log PATH` | File that gets everything Houdini and the renderer print. Its last lines show under the board. Default: `simmer.log` in the temp folder. |

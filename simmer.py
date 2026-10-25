@@ -81,6 +81,10 @@ def parse_args(argv):
     parser.add_argument("--no-tui", action="store_true",
                         help="No full-screen view: redraw the board in place, "
                              "with the Houdini output mixed in.")
+    parser.add_argument("--interleave", type=int, default=0, metavar="N",
+                        help="Render N frames of each render ROP in turn, so all "
+                             "layers grow together (1 = one frame of each). "
+                             "Default 0: each ROP end to end, one after the other.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Resolve and print the targets, cook nothing.")
     parser.add_argument("--allow-existing", action="store_true",
@@ -201,7 +205,7 @@ def main(argv):
         if rop_targets:
             cook_rops(rop_targets)
         if render_targets:
-            cook_renders(render_targets)
+            cook_renders(render_targets, args.interleave)
     except KeyboardInterrupt:
         status = EXIT_INTERRUPTED
         print("\n  Stopped by user.")

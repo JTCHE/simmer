@@ -166,7 +166,34 @@ def main():
     test_target_progress(tmp)
     test_choose_version(tmp)
     test_frame_runs()
+    test_interleave(tmp)
     print("all checks passed")
+
+
+def test_interleave(tmp):
+    calls = []
+
+    class Node(object):
+        def __init__(self, name):
+            self.name = name
+
+        def render(self, frame_range, **kwargs):
+            calls.append((self.name, frame_range))
+
+    def target(name):
+        t = renders.RenderTarget.__new__(renders.RenderTarget)
+        t.node = Node(name)
+        t.frames = [1001, 1003, 1005]
+        t.paths = [os.path.join(tmp, "%s.%d.exr" % (name, f)) for f in t.frames]
+        return t
+
+    renders.cook_renders([target("a"), target("b")], interleave=1)
+    assert calls == [("a", (1001, 1001, 1)), ("b", (1001, 1001, 1)),
+                     ("a", (1003, 1003, 1)), ("b", (1003, 1003, 1)),
+                     ("a", (1005, 1005, 1)), ("b", (1005, 1005, 1))], calls
+    del calls[:]
+    renders.cook_renders([target("a"), target("b")], interleave=0)
+    assert calls == [("a", (1001, 1005, 2)), ("b", (1001, 1005, 2))], calls
 
 
 def test_frame_runs():

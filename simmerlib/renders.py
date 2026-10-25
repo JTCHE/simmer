@@ -208,8 +208,28 @@ def frames_to_render(frames, paths):
             if not frame_on_disk(p) or os.path.getsize(p) < floor]
 
 
-def cook_renders(targets):
-    for target in targets:
-        for start, end, step in frame_runs(frames_to_render(target.frames, target.paths)):
-            target.node.render(frame_range=(start, end, step),
-                               verbose=True, output_progress=True)
+def render_frames(target, frames):
+    for start, end, step in frame_runs(frames):
+        target.node.render(frame_range=(start, end, step),
+                           verbose=True, output_progress=True)
+
+
+def cook_renders(targets, interleave=0):
+    """Render the frames each target is missing.
+
+    interleave 0: each ROP end to end, one after the other. interleave N:
+    N frames of each ROP in turn (round robin), so every render layer grows
+    together and a comp can start on all of them. Each turn starts husk
+    again, which costs a few seconds per call.
+    """
+    queues = [[target, frames_to_render(target.frames, target.paths)] for target in targets]
+    if interleave <= 0:
+        for target, frames in queues:
+            render_frames(target, frames)
+        return
+    while any(frames for _, frames in queues):
+        for queue in queues:
+            target, frames = queue
+            queue[1] = frames[interleave:]
+            if frames[:interleave]:
+                render_frames(target, frames[:interleave])
