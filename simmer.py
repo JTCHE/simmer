@@ -73,6 +73,42 @@ def suppress_crash_dialogs():
         pass
 
 
+def keep_awake():
+    """Stop Windows from sleeping while simmer runs.
+
+    An overnight cook started from a console does not count as activity, so the
+    machine sleeps after its idle timeout and the cook stops with it. The flag
+    lasts until this process exits.
+    """
+    if os.name != "nt":
+        return
+    try:
+        # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+    except Exception:
+        pass
+
+
+def get_vram_gb():
+    """Return (used_gb, total_gb) of the first GPU, or (-1, -1).
+
+    Axiom keeps its fields on the GPU and spills into system RAM over PCIe when
+    the card is full, which makes every frame several times slower. A full card
+    is the first thing to look at when a frame time jumps.
+    """
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        used, total = out.splitlines()[0].split(",")
+        return float(used) / 1024, float(total) / 1024
+    except Exception:
+        return -1.0, -1.0
+
+
 def get_ram_gb():
     """Return (used_gb, total_gb) of physical RAM, or (-1, -1)."""
     if os.name != "nt":
@@ -150,7 +186,10 @@ class Target(object):
         start = int(node.parm("f1").eval())
         end = int(node.parm("f2").eval())
         step = max(1, int(node.parm("f3").eval()))
-        self.frames = list(range(start, end + 1, step))
+        # A File Cache with Substeps writes one file per sub-frame too.
+        sub = max(1, int(node.parm("substeps").eval())) if node.parm("substeps") else 1
+        self.frames = [f + i / float(sub) for f in range(start, end + 1, step)
+                       for i in range(sub) if f + i / float(sub) <= end]
         # Resolve every expected path once. sopoutput is frame dependent, so a
         # per-frame eval is the only honest way to know the name; doing it on
         # every poll instead would cost a cook of the expression each second.
@@ -304,6 +343,12 @@ class Board(object):
 
         ram_used, ram_total = get_ram_gb()
         ram = "  RAM %.0f/%.0fGB" % (ram_used, ram_total) if ram_total > 0 else ""
+        # nvidia-smi costs a process launch, so read it every fifth tick only.
+        if self.tick % 5 == 0:
+            self.vram = get_vram_gb()
+        vram_used, vram_total = getattr(self, "vram", (-1.0, -1.0))
+        if vram_total > 0:
+            ram += "  VRAM %.1f/%.0fGB" % (vram_used, vram_total)
 
         lines = [""]
         for target in self.targets:
@@ -386,10 +431,20 @@ def cook_rops(targets):
         if not missing:
             continue
         render = target.node.node("render") or target.node
-        target.node.parm("loadfromdisk").set(0)
+        load = target.node.parm("loadfromdisk")
+        was_loading = load.eval()
+        load.set(0)
         step = max(1, int(target.node.parm("f3").eval()))
-        render.render(frame_range=(missing[0], target.frames[-1], step),
-                      ignore_inputs=False)
+        if target.node.parm("substeps"):
+            step = step / float(max(1, int(target.node.parm("substeps").eval())))
+        try:
+            render.render(frame_range=(missing[0], target.frames[-1], step),
+                          ignore_inputs=False)
+        finally:
+            # Load the files just written: a later target that reads this cache
+            # must not recook it live (Cloth_Sim rebuilt its collider at every
+            # substep, 6x slower).
+            load.set(was_loading)
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +473,10 @@ def parse_args(argv):
                              "target, expressions included.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Resolve and print the targets, cook nothing.")
+    parser.add_argument("--allow-existing", action="store_true",
+                        help="Cook even when a target already has files on disk. "
+                             "Without it, simmer refuses, so a finished cache is "
+                             "never replaced by accident.")
     args = parser.parse_args(argv)
     if not args.top and not args.rop:
         parser.error("give --top or at least one --rop")
@@ -451,15 +510,62 @@ def coerce(value):
     return value
 
 
+OVERRIDE_PREFIX = ".simmer_"
+
+
+def save_override_copy(hip):
+    """Save the scene, overrides included, as a copy next to `hip`.
+
+    Same folder, so $HIP and paths relative to it do not move. The name starts
+    with OVERRIDE_PREFIX, which newest_hip skips, and the copy is overwritten
+    by the next run. The original .hip is never written.
+    """
+    folder, name = os.path.split(os.path.abspath(hip))
+    copy = os.path.join(folder, OVERRIDE_PREFIX + name)
+    hou.hipFile.save(copy, save_to_recent_files=False)
+    return copy
+
+
 def newest_hip(path):
     """Accept a .hip file, or a directory whose newest .hip is wanted."""
     if not os.path.isdir(path):
         return path
     hips = [os.path.join(path, f) for f in os.listdir(path)
-            if f.lower().endswith((".hip", ".hipnc", ".hiplc"))]
+            if f.lower().endswith((".hip", ".hipnc", ".hiplc"))
+            and not f.startswith(OVERRIDE_PREFIX)]
     if not hips:
         raise SystemExit("No .hip file in %s" % path)
     return max(hips, key=os.path.getmtime)
+
+
+def hip_houdini_version(path):
+    """The Houdini version that saved a .hip, e.g. "21.0.829", or None.
+
+    It sits in the first few kilobytes of the file as _HIP_SAVEVERSION.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(64 * 1024).decode("latin-1")
+    except OSError:
+        return None
+    marker = "_HIP_SAVEVERSION = '"
+    at = head.find(marker)
+    if at < 0:
+        return None
+    return head[at + len(marker):head.find("'", at + len(marker))]
+
+
+def warn_if_wrong_houdini(hip):
+    """Say so when this Houdini is not the one that saved the scene.
+
+    A newer Houdini opens an older scene with its own node versions and without
+    the plug-ins (Axiom) built for the older one. The launcher picks the
+    matching install; this catches a direct hython call that did not.
+    """
+    wanted = hip_houdini_version(hip)
+    running = hou.applicationVersionString()
+    if wanted and wanted != running:
+        print("  WARNING: scene saved by Houdini %s, running %s" % (wanted, running))
 
 
 def apply_overrides(overrides):
@@ -493,6 +599,9 @@ def main(argv):
         pass
 
     args = parse_args(argv)
+    args.hip = newest_hip(args.hip)
+    warn_if_wrong_houdini(args.hip)
+    keep_awake()
 
     print("\nLoading %s" % args.hip)
     hou.hipFile.load(args.hip, suppress_save_prompt=True, ignore_load_warnings=True)
@@ -521,6 +630,23 @@ def main(argv):
             print("    %-24s %d already on disk" % (target.name, target.count_on_disk()))
         return 0
 
+    on_disk = [t for t in targets if t.count_on_disk()]
+    if on_disk and not args.allow_existing:
+        # An overnight run must never replace a finished cache by accident,
+        # e.g. a version slider left on the version the scene reads.
+        print("\n  REFUSED: these caches already have files on disk:")
+        for target in on_disk:
+            print("    %-24s %d/%d  %s" % (target.name, target.count_on_disk(),
+                                          target.total, target.directory))
+        print("  Use a new version, or pass --allow-existing to write over them"
+              " (also needed to resume a run).")
+        return 2
+
+    if args.top and (args.set or args.frames):
+        # TOP work items cook out of process and load the .hip from disk, so
+        # overrides made only in memory would never reach them.
+        print("  overrides saved to %s" % save_override_copy(args.hip))
+
     board = Board(targets, os.path.basename(args.hip))
     stop = threading.Event()
     watcher = threading.Thread(target=watch, args=(board, stop), daemon=True)
@@ -546,6 +672,14 @@ def main(argv):
     total = sum(t.total for t in targets)
     elapsed = time.time() - board.started_at
     print("  %d/%d frames in %s" % (done, total, fmt_duration(elapsed)))
+    if status == 0 and done < total:
+        # The cook can report success while writing other files than the ones
+        # expected (another version, another range): count that as a failure.
+        status = 1
+        for target in targets:
+            if target.remaining:
+                print("  MISSING: %s has %d/%d frames in %s"
+                      % (target.name, target.done, target.total, target.directory))
     return status
 
 
