@@ -25,12 +25,11 @@ def test_fmt_duration():
 
 
 def test_make_bar():
-    assert display.make_bar(0.0, 10) == display.BAR_EMPTY * 10
-    assert display.make_bar(1.0, 10) == display.BAR_FILL * 10
-    assert display.make_bar(0.5, 10) == display.BAR_FILL * 5 + display.BAR_EMPTY * 5
-    # Out of range must not produce a bar of the wrong width.
-    assert len(display.make_bar(2.0, 10)) == 10
-    assert len(display.make_bar(-1.0, 10, tick=3)) == 10
+    for fraction, filled in ((0.0, 0), (1.0, 10), (0.5, 5), (2.0, 10), (-1.0, 0)):
+        bar = display.make_bar(fraction, 10)
+        # Always exactly 10 cells on screen, whatever the fraction.
+        assert display.visible_len(bar) == 10
+        assert display.ESCAPE.sub("", bar.split(display.DIM)[0]) == display.BAR_CELL * filled
 
 
 def test_coerce():

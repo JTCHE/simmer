@@ -4,20 +4,28 @@ import ctypes
 import datetime
 import os
 import re
-import shutil
 import sys
 import time
 
 from .system import get_ram_gb, get_vram_gb
 
 
-BAR_WAVE = "░▒▓▒"
+# A bar is one thin line: the done part in colour, the rest dim. Shade blocks
+# (the old look) render as a dotted grid in Cascadia and most console fonts.
+BAR_CELL = "━"
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+DONE_MARK = "✓"
+
+RESET = "\033[0m"
+DIM = "\033[90m"
+BOLD = "\033[1m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
-BAR_FILL = "█"
-
-
-BAR_EMPTY = "░"
+def visible_len(text):
+    return len(ESCAPE.sub("", text))
 
 
 def fmt_duration(seconds):
@@ -37,22 +45,21 @@ def fmt_eta(seconds):
     if seconds is None or seconds < 0:
         return "ETA --"
     end = datetime.datetime.now() + datetime.timedelta(seconds=seconds)
-    return "ETA %s [%s %s]" % (fmt_duration(seconds), end.strftime("%a"),
-                              end.strftime("%H:%M"))
+    return "ETA %s (%s %s)" % (fmt_duration(seconds), end.strftime("%a"), end.strftime("%H:%M"))
 
 
-def make_bar(fraction, width, tick=None):
-    """A bar of `width` cells. `tick` animates the empty part while working."""
+def make_bar(fraction, width, colour=CYAN):
+    """A bar of exactly `width` cells: the done part in `colour`, the rest dim."""
     filled = int(round(width * max(0.0, min(1.0, fraction))))
-    empty = width - filled
-    if tick is None or empty == 0:
-        return BAR_FILL * filled + BAR_EMPTY * empty
-    wave = "".join(BAR_WAVE[(i - tick) % len(BAR_WAVE)] for i in range(empty))
-    return BAR_FILL * filled + wave
+    return "%s%s%s%s%s" % (colour, BAR_CELL * filled, DIM, BAR_CELL * (width - filled), RESET)
 
 
 class Board(object):
-    """Redraws a fixed block of lines in place, one line per target."""
+    """One row per target, a total row and a status line.
+
+    `lines(width)` builds the rows; render() polls the targets and draws them,
+    full screen through a Screen, or in place under the text already printed.
+    """
 
     def __init__(self, targets, header, screen=None):
         self.targets = targets
@@ -61,24 +68,30 @@ class Board(object):
         self.started_at = time.time()
         self.lines_drawn = 0
         self.tick = 0
+        self.vram = (-1.0, -1.0)
         # The filesystem cannot say which target a scheduler is working on
         # before that target writes its first file. The last one that gained a
         # frame is the only honest guess, so nothing is marked until then.
         self.last_gainer = None
         self.name_width = max([len(t.name) for t in targets] + [len("TOTAL")])
+        # Frames already on disk are not work done by this run: without this
+        # baseline they made the time per frame, and so the ETA, far too low.
+        for target in targets:
+            target.done = target.count_on_disk()
+            target.baseline = target.done
+            if target.done >= target.total:
+                target.finished_at = self.started_at
 
-    def _row(self, label, done, total, extra, active):
+    def _row(self, mark, label, done, total, extra, bar_width, colour, bold=False):
         fraction = done / float(total) if total else 0.0
-        cols = shutil.get_terminal_size(fallback=(120, 24)).columns
-        mark = "+" if total and done >= total else (">" if active else " ")
-        head = "  %s %-*s " % (mark, self.name_width, label)
-        tail = " %5.1f%%  %s/%s%s" % (fraction * 100, done, total, extra)
-        width = max(8, min(28, cols - len(head) - len(tail) - 4))
-        bar = make_bar(fraction, width, self.tick if active else None)
-        line = "%s[%s]%s" % (head, bar, tail)
-        return line[:cols - 1]
+        name = "%-*s" % (self.name_width, label)
+        if bold:
+            name = BOLD + name + RESET
+        return "  %s %s  %s  %5.1f%%  %*d/%d%s" % (
+            mark, name, make_bar(fraction, bar_width, colour),
+            fraction * 100, len(str(total)), done, total, extra)
 
-    def render(self):
+    def lines(self, width):
         now = time.time()
         for target in self.targets:
             if target.poll(now):
@@ -86,42 +99,59 @@ class Board(object):
 
         done_total = sum(t.done for t in self.targets)
         grand_total = sum(t.total for t in self.targets)
+        done_here = sum(t.done - getattr(t, "baseline", 0) for t in self.targets)
         elapsed = now - self.started_at
-
         # A target that has not written anything yet has no measured cost, so
-        # borrow the mean cost of the frames written so far this session.
-        fallback = elapsed / done_total if done_total else 0.0
-        eta = sum(t.eta(fallback) for t in self.targets) if done_total else -1.0
+        # borrow the mean cost of the frames this run wrote.
+        fallback = elapsed / done_here if done_here else 0.0
+        eta = sum(t.eta(fallback) for t in self.targets) if done_here else -1.0
+
+        # The rest of the row after the bar: "  100.0%  75/75  took 1h02m" at most.
+        bar_width = max(10, min(48, width - self.name_width - 40))
+        spinner = SPINNER[self.tick % len(SPINNER)]
+        rows = []
+        for target in self.targets:
+            finished = target.remaining == 0
+            active = target is self.last_gainer and not finished
+            extra = ""
+            if target.last_frame_time >= 0 and not finished:
+                extra = "  last %s" % fmt_duration(target.last_frame_time)
+            elif finished and target.finished_at and target.started_at:
+                extra = "  took %s" % fmt_duration(target.finished_at - target.started_at)
+            if finished:
+                mark, colour = GREEN + DONE_MARK + RESET, GREEN
+            elif active:
+                mark, colour = CYAN + spinner + RESET, CYAN
+            else:
+                mark, colour = " ", CYAN
+            rows.append(self._row(mark, target.name, target.done, target.total, extra,
+                                  bar_width, colour))
+
+        rows.append("  " + DIM + "─" * (self.name_width + bar_width + 20) + RESET)
+        # The total row always spins: the sign that simmer is alive even while
+        # a target renders its first frame and writes nothing.
+        total_mark = GREEN + DONE_MARK + RESET if done_total >= grand_total else spinner
+        rows.append(self._row(total_mark, "TOTAL", done_total, grand_total, "", bar_width,
+                              GREEN if done_total >= grand_total else CYAN, bold=True))
 
         ram_used, ram_total = get_ram_gb()
-        ram = "  RAM %.0f/%.0fGB" % (ram_used, ram_total) if ram_total > 0 else ""
         # nvidia-smi costs a process launch, so read it every fifth tick only.
         if self.tick % 5 == 0:
             self.vram = get_vram_gb()
-        vram_used, vram_total = getattr(self, "vram", (-1.0, -1.0))
-        if vram_total > 0:
-            ram += "  VRAM %.1f/%.0fGB" % (vram_used, vram_total)
+        status = ["elapsed %s" % fmt_duration(elapsed), fmt_eta(eta)]
+        if ram_total > 0:
+            status.append("RAM %.0f/%.0f GB" % (ram_used, ram_total))
+        if self.vram[1] > 0:
+            status.append("VRAM %.1f/%.0f GB" % self.vram)
+        rows.append("    " + DIM + "   ".join(status) + RESET)
+        return rows
 
-        lines = [""]
-        for target in self.targets:
-            active = target is self.last_gainer and target.remaining > 0
-            extra = ""
-            if target.last_frame_time >= 0 and target.remaining:
-                extra = "  last %s" % fmt_duration(target.last_frame_time)
-            elif target.finished_at and target.started_at:
-                extra = "  took %s" % fmt_duration(target.finished_at - target.started_at)
-            lines.append(self._row(target.name, target.done, target.total, extra, active))
-        lines.append("  " + "-" * (self.name_width + 34))
-        # The total bar always animates: it is the sign that simmer is alive
-        # even while a target cooks its first frame and writes nothing.
-        lines.append(self._row("TOTAL", done_total, grand_total,
-                               "  %s  %s%s" % (fmt_duration(elapsed), fmt_eta(eta), ram),
-                               done_total < grand_total))
-        lines.append("")
-
+    def render(self):
         if self.screen is not None:
-            self.screen.draw(self.header, lines)
+            self.screen.draw(self.header, self.lines(self.screen.size().columns - 1))
         else:
+            columns = os.get_terminal_size().columns if sys.stdout.isatty() else 120
+            lines = [""] + self.lines(columns - 1) + [""]
             out = []
             if self.lines_drawn:
                 out.append("\033[%dA" % self.lines_drawn)
@@ -143,7 +173,8 @@ class Screen(object):
     tick. close() gives the console back as it was.
     """
 
-    ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    # Husk prints one of these per frame; the frame lines already say it.
+    LOG_NOISE = ("ALF_PROGRESS",)
 
     def __init__(self, log_path):
         self.log_path = os.path.abspath(log_path)
@@ -154,7 +185,8 @@ class Screen(object):
             kernel32 = ctypes.windll.kernel32
             self.old_cp = kernel32.GetConsoleOutputCP()
             kernel32.SetConsoleOutputCP(65001)
-        self.log = open(self.log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        # One log per run: the tail must show this run, not an older one.
+        self.log = open(self.log_path, "w", encoding="utf-8", errors="replace", buffering=1)
         sys.stdout.flush()
         sys.stderr.flush()
         self.saved = (os.dup(1), os.dup(2), sys.stdout, sys.stderr)
@@ -200,6 +232,8 @@ class Screen(object):
             return os.terminal_size((120, 30))
 
     def log_tail(self, count, width):
+        if count <= 0:
+            return []
         try:
             with open(self.log_path, "rb") as handle:
                 handle.seek(0, os.SEEK_END)
@@ -209,23 +243,27 @@ class Screen(object):
             return []
         lines = []
         for line in text.splitlines():
-            line = self.ESCAPE.sub("", line).split("\r")[-1].rstrip()
-            if line:
+            line = ESCAPE.sub("", line).split("\r")[-1].rstrip()
+            if line.strip() and not line.lstrip().startswith(self.LOG_NOISE):
                 lines.append(line[:width])
-        return lines[-count:] if count > 0 else []
+        return lines[-count:]
 
     def draw(self, header, board_lines):
         size = self.size()
         width = size.columns - 1
         clock = time.strftime("%H:%M:%S")
-        title = " simmer  %s" % header
-        top = [title + " " * max(1, width - len(title) - len(clock)) + clock,
-               " " + "=" * (width - 1)]
-        body = [line[:width] for line in board_lines]
-        log_head = [" log  %s" % self.log_path, " " + "-" * (width - 1)]
-        room = size.lines - len(top) - len(body) - len(log_head) - 1
-        tail = ["   " + line for line in self.log_tail(room, width - 3)]
-        lines = (top + body + log_head + tail)[:size.lines - 1]
+        title = " %ssimmer%s  %s" % (BOLD, RESET, header)
+        gap = max(1, width - visible_len(title) - len(clock) - 1)
+        top = [title + " " * gap + DIM + clock + RESET,
+               " " + DIM + "─" * (width - 1) + RESET, ""]
+        path = self.log_path
+        if len(path) > width - 7:
+            path = "…" + path[-(width - 8):]
+        log_head = ["", " %slog%s  %s%s%s" % (BOLD, RESET, DIM, path, RESET),
+                    " " + DIM + "─" * (width - 1) + RESET]
+        room = size.lines - len(top) - len(board_lines) - len(log_head) - 1
+        tail = ["   " + DIM + line + RESET for line in self.log_tail(room, width - 3)]
+        lines = (top + board_lines + log_head + tail)[:size.lines - 1]
         self.console.write("\033[H" + "".join(line + "\033[K\n" for line in lines) + "\033[J")
         self.console.flush()
 
