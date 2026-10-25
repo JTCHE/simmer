@@ -101,10 +101,11 @@ class Board(object):
         grand_total = sum(t.total for t in self.targets)
         done_here = sum(t.done - getattr(t, "baseline", 0) for t in self.targets)
         elapsed = now - self.started_at
-        # A target that has not written anything yet has no measured cost, so
-        # borrow the mean cost of the frames this run wrote.
-        fallback = elapsed / done_here if done_here else 0.0
-        eta = sum(t.eta(fallback) for t in self.targets) if done_here else -1.0
+        # Remaining frames at this run's overall rate. A sum of per-target
+        # rates counts the same hour once per target when targets take turns
+        # (--interleave) or cook in parallel (TOP): 6 layers showed 19 h for 3.
+        remaining = sum(t.remaining for t in self.targets)
+        eta = remaining * elapsed / done_here if done_here else -1.0
 
         # The rest of the row after the bar: "  100.0%  75/75  took 1h02m" at most.
         bar_width = max(10, min(48, width - self.name_width - 40))

@@ -77,7 +77,6 @@ class FakeTarget(caches.Target):
         self.started_at = None
         self.finished_at = None
         self.last_frame_time = -1.0
-        self.ema = 0.0
         self._last_event = None
 
 
@@ -92,12 +91,10 @@ def test_target_progress(tmp):
     assert target.poll(110.0) == 1
     # The first file gives no interval to measure, so no cost is claimed yet.
     assert target.last_frame_time == -1.0
-    assert target.eta(fallback_per_frame=5.0) == 15.0
 
     open(paths[1], "w").close()
     assert target.poll(120.0) == 1
     assert target.last_frame_time == 10.0
-    assert target.eta(fallback_per_frame=5.0) == 20.0
 
     # Two files appearing between two polls is one event of two frames.
     open(paths[2], "w").close()
@@ -106,7 +103,6 @@ def test_target_progress(tmp):
     assert target.last_frame_time == 5.0
     assert target.remaining == 0
     assert target.finished_at == 130.0
-    assert target.eta(fallback_per_frame=5.0) == 0.0
 
 
 def test_cook_rops_restores_load(tmp):

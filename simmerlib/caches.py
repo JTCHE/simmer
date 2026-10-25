@@ -30,7 +30,6 @@ class Target(object):
         self.started_at = None
         self.finished_at = None
         self.last_frame_time = -1.0
-        self.ema = 0.0
         self._last_event = None
 
     @property
@@ -49,9 +48,6 @@ class Target(object):
         if self._last_event is not None:
             per_frame = (now - self._last_event) / gained
             self.last_frame_time = per_frame
-            # Reactive EMA: late pyro frames cost several times an early one,
-            # so a slow-moving average lies about the remaining time.
-            self.ema = per_frame if self.ema == 0 else 0.55 * per_frame + 0.45 * self.ema
         self._last_event = now
         if self.started_at is None:
             self.started_at = now
@@ -63,12 +59,6 @@ class Target(object):
     @property
     def remaining(self):
         return max(0, self.total - self.done)
-
-    def eta(self, fallback_per_frame):
-        per_frame = self.ema if self.ema > 0 else fallback_per_frame
-        if per_frame <= 0:
-            return -1.0
-        return self.remaining * per_frame
 
 
 def resolve_nodes(top_path, rop_paths):
