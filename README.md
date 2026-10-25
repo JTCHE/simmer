@@ -1,0 +1,103 @@
+# simmer
+
+Cook Houdini caches from the terminal, with a live progress board.
+
+A File Cache SOP or a TOP network gives you almost nothing to look at while it
+runs: no count of caches finished, no frames-per-cache, no ETA. simmer runs the
+cook under `hython` and draws a board that answers those questions once a
+second.
+
+```
+  + Environment_Collider     [████████████████████████████] 100.0%  73/73   took 4m12s
+  > Skin_Simulation          [█████████▓▒░░░░░░░░░░░░░░░░░]  34.4%  55/160  last 18s
+    Aura_Walking             [░░░░░░░░░░░░░░░░░░░░░░░░░░░░]   0.0%  0/160
+    Aura_Hole                [░░░░░░░░░░░░░░░░░░░░░░░░░░░░]   0.0%  0/73
+    Main_Char_Walking_Trail  [░░░░░░░░░░░░░░░░░░░░░░░░░░░░]   0.0%  0/160
+  ------------------------------------------
+    TOTAL                    [██████▒░░░░░░░░░░░░░░░░░░░░░]  22.6%  128/566  21m04s  ETA 1h48m [Tue 23:41]  RAM 41/64GB
+```
+
+## Use
+
+```bat
+simmer.bat --hip scene.hip --top /obj/geo1/cache_all
+simmer.bat --hip scene.hip --rop /obj/geo1/mycache --rop /obj/geo1/other
+```
+
+The launcher runs the Houdini that saved the scene (read from
+`_HIP_SAVEVERSION` in the `.hip` by `hip_version.ps1`). A newer Houdini opens an
+older scene without the plug-ins built for it: Houdini 22 cannot load Axiom
+4.0, and the scene fails to load. When that install is missing, it falls back
+to the newest one. A project only keeps a one-line `.bat` of its own:
+
+```bat
+@echo off
+call "C:\Users\john\Desktop\experiments\simmer\simmer.bat" ^
+    --hip "%~dp0..\..\DCCs\Houdini\Main" ^
+    --top /obj/main_char_pyro/cache_all %*
+```
+
+## Flags
+
+| Flag | What it does |
+| --- | --- |
+| `--hip PATH` | Scene to load. Required. A directory means the newest `.hip` inside it, so a project `.bat` survives a version bump. |
+| `--top PATH` | TOP network to cook. Every `ropfetch` that its output (display) node pulls becomes a watched cache; one wired out of that chain is not cooked and not watched. PDG decides the order. |
+| `--rop PATH` | File Cache SOP to cook directly. Repeatable; cooked in the order given. |
+| `--render PATH` | USD Render ROP, or a network (e.g. `/stage`) whose render ROPs all run, in network order. Bypassed ROPs are skipped. Repeatable. |
+| `--exclude PATTERN` | Render ROP path not to run (fnmatch), e.g. `/stage/usdrender_final`. Repeatable. |
+| `--keep-version` | Render to the version the scene names; do not pick one from disk. |
+| `--frames START [END]` | Cook this range, or one frame (a hero frame), instead of the range each cache node carries. A hero frame goes into the render version already started. Replaces `f1`/`f2`, expressions included. |
+| `--set PARM=VALUE` | Write a parameter before cooking, e.g. `--set "/obj/geo1/cache/version=8"`. Repeatable. Replaces an expression when it finds one, and says so. Quote it: `cmd` splits an unquoted argument at the `=`. |
+| `--step N` | Every Nth frame of the range (sets `f3`). A render only fills the frames that are missing, so `--step 2` then `--step 1` renders the odd frames, then only the even ones. |
+| `--dry-run` | Print the resolved targets and what is already on disk. Cook nothing. |
+| `--allow-existing` | Cook even when a target already has files on disk. Without it simmer refuses (exit 2), so a finished cache is never replaced by accident. Needed to resume a run. |
+| `-y` / `--yes` | Launcher only: no pause at the end, so scripts can chain. |
+| `--log PATH` | Launcher only: also write the output to a file. |
+
+## Render versions
+
+With `--render`, simmer reads the file each ROP writes (the `productName` of
+its render settings' products) and finds the `vNNN` folder in that path. It
+looks at the newest `vNNN` folder on disk next to it:
+
+- it holds some but not all of these ROPs' frames: the last render was cut
+  off, so simmer finishes it, from the frame before the first missing one;
+- it holds none of them, or all of them: simmer renders into the next
+  version, so a finished render is never written over.
+
+It writes the chosen version over the old one in every string parameter under
+the `--render` network (folder and file name), in memory only: the `.hip` is
+not saved. A project keeps one `.bat` that never changes on a version bump.
+
+## How progress is measured
+
+From the filesystem. simmer resolves the exact path each target will write for
+each frame, then counts the files that exist, once a second. That signal is the
+same whether PDG batches the frames, runs them out of process, or a File Cache
+ROP writes them in a single blocking call — and it stays honest across a
+restart, because the files that are already there are already counted.
+
+Frame cost is tracked per target with a reactive moving average (a late pyro
+frame costs several times an early one, so a slow average lies about the
+remaining time). A target that has not written anything yet is estimated with
+the mean cost of the frames written so far this session.
+
+## Known ceilings
+
+- No process restart between frames to release DOP memory. A long pyro sim
+  driven by `--rop` in one `hython` grows its RAM until the machine gives up. In
+  `--top` mode, a scheduler that runs work items out of process avoids that.
+  Add a restart loop if `--rop` mode turns out to need one.
+- Resume for `--rop` cooks from the first missing frame to the end. A hole in
+  the middle of a cached range is re-cooked along with everything after it.
+- `--frames` and `--set` never write the `.hip`. In `--top` mode the work items
+  cook out of process and load a scene from disk, so simmer saves the changed
+  scene as `.simmer_<name>.hip` next to it and cooks that. Without this the
+  overrides were silently ignored. `--hip <folder>` skips these copies.
+- A run that ends with frames missing exits 1 and names the caches, even when
+  PDG reports success (another version or range was written).
+- The board shows GPU memory (`nvidia-smi`). Axiom slows down several times
+  when the card is full and it spills into system RAM.
+- simmer keeps Windows awake while it runs, so an overnight cook is not
+  stopped by sleep.

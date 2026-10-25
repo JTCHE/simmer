@@ -1,0 +1,212 @@
+"""Self-check for the parts of simmer that do not need Houdini.
+
+Run with any Python 3: `python test_simmer.py`. A stub `hou` module is put in
+place first, because simmer imports hou at module level and the point here is
+to check the arithmetic and the formatting, not Houdini.
+"""
+
+import os
+import sys
+import tempfile
+import types
+
+sys.modules.setdefault("hou", types.ModuleType("hou"))
+sys.modules["hou"].OperationFailed = type("OperationFailed", (Exception,), {})
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import simmer  # noqa: E402
+
+
+def test_fmt_duration():
+    assert simmer.fmt_duration(-1) == "--"
+    assert simmer.fmt_duration(45) == "45s"
+    assert simmer.fmt_duration(90) == "1m30s"
+    assert simmer.fmt_duration(3725) == "1h02m"
+
+
+def test_make_bar():
+    assert simmer.make_bar(0.0, 10) == simmer.BAR_EMPTY * 10
+    assert simmer.make_bar(1.0, 10) == simmer.BAR_FILL * 10
+    assert simmer.make_bar(0.5, 10) == simmer.BAR_FILL * 5 + simmer.BAR_EMPTY * 5
+    # Out of range must not produce a bar of the wrong width.
+    assert len(simmer.make_bar(2.0, 10)) == 10
+    assert len(simmer.make_bar(-1.0, 10, tick=3)) == 10
+
+
+def test_coerce():
+    assert simmer.coerce("8") == 8
+    assert simmer.coerce("0.02") == 0.02
+    assert simmer.coerce("custom") == "custom"
+
+
+def test_newest_hip(tmp):
+    a = os.path.join(tmp, "scene_v001.hip")
+    b = os.path.join(tmp, "scene_v002.hip")
+    for path, mtime in ((a, 1000), (b, 2000)):
+        open(path, "w").close()
+        os.utime(path, (mtime, mtime))
+    assert simmer.newest_hip(tmp) == b
+    assert simmer.newest_hip(a) == a
+    # The override copy simmer saves must never be picked as the scene.
+    copy = os.path.join(tmp, simmer.OVERRIDE_PREFIX + "scene_v002.hip")
+    open(copy, "w").close()
+    os.utime(copy, (3000, 3000))
+    assert simmer.newest_hip(tmp) == b
+
+
+def test_hip_houdini_version(tmp):
+    hip = os.path.join(tmp, "versioned.hip")
+    with open(hip, "wb") as handle:
+        handle.write(b"070707\x00junk\nset -g _HIP_SAVEVERSION = '21.0.829'\nmore")
+    assert simmer.hip_houdini_version(hip) == "21.0.829"
+    blank = os.path.join(tmp, "blank.hip")
+    open(blank, "w").close()
+    assert simmer.hip_houdini_version(blank) is None
+    assert simmer.hip_houdini_version(os.path.join(tmp, "missing.hip")) is None
+
+
+class FakeTarget(simmer.Target):
+    """A Target built from a list of paths instead of from a Houdini node."""
+
+    def __init__(self, paths):
+        self.node = None
+        self.name = "fake"
+        self.frames = list(range(len(paths)))
+        self.paths = paths
+        self.total = len(paths)
+        self.done = 0
+        self.started_at = None
+        self.finished_at = None
+        self.last_frame_time = -1.0
+        self.ema = 0.0
+        self._last_event = None
+
+
+def test_target_progress(tmp):
+    paths = [os.path.join(tmp, "f%d.bgeo.sc" % i) for i in range(4)]
+    target = FakeTarget(paths)
+
+    assert target.poll(100.0) == 0
+    assert target.remaining == 4
+
+    open(paths[0], "w").close()
+    assert target.poll(110.0) == 1
+    # The first file gives no interval to measure, so no cost is claimed yet.
+    assert target.last_frame_time == -1.0
+    assert target.eta(fallback_per_frame=5.0) == 15.0
+
+    open(paths[1], "w").close()
+    assert target.poll(120.0) == 1
+    assert target.last_frame_time == 10.0
+    assert target.eta(fallback_per_frame=5.0) == 20.0
+
+    # Two files appearing between two polls is one event of two frames.
+    open(paths[2], "w").close()
+    open(paths[3], "w").close()
+    assert target.poll(130.0) == 2
+    assert target.last_frame_time == 5.0
+    assert target.remaining == 0
+    assert target.finished_at == 130.0
+    assert target.eta(fallback_per_frame=5.0) == 0.0
+
+
+def test_cook_rops_restores_load(tmp):
+    # A cache written in this run must load from disk afterwards, or a later
+    # target that reads it recooks it live.
+    class Parm:
+        def __init__(self, value): self.value = value
+        def eval(self): return self.value
+        def set(self, value): self.value = value
+
+    class Node:
+        def __init__(self):
+            self.parms = {"loadfromdisk": Parm(1), "f3": Parm(1), "substeps": Parm(1)}
+            self.load_during_render = None
+        def parm(self, name): return self.parms.get(name)
+        def node(self, name): return None
+        def render(self, frame_range, ignore_inputs):
+            self.load_during_render = self.parms["loadfromdisk"].eval()
+
+    node = Node()
+    target = types.SimpleNamespace(node=node, frames=[1, 2],
+                                   paths=[os.path.join(tmp, "missing%d" % i) for i in range(2)])
+    simmer.cook_rops([target])
+    assert node.load_during_render == 0
+    assert node.parm("loadfromdisk").eval() == 1
+
+
+def test_ordered_top_children_skips_unwired():
+    # A cache wired out of the output chain never cooks, so it is not watched.
+    class Node:
+        def __init__(self, name, top, inputs=()):
+            self.name, self.top, self._inputs = name, top, list(inputs)
+        def path(self): return "/top/" + self.name
+        def parent(self): return self.top
+        def inputs(self): return self._inputs
+        def type(self): return types.SimpleNamespace(name=lambda: "ropfetch")
+
+    top = types.SimpleNamespace()
+    cloth = Node("cloth", top)
+    aura = Node("aura", top)
+    trail = Node("trail", top, [aura])
+    out = Node("out", top, [trail])
+    top.children = lambda: [cloth, aura, trail, out]
+    top.displayNode = lambda: out
+    assert [n.name for n in simmer.ordered_top_children(top)] == ["aura", "trail", "out"]
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="simmer_test_")
+    test_ordered_top_children_skips_unwired()
+    test_cook_rops_restores_load(tmp)
+    test_fmt_duration()
+    test_make_bar()
+    test_coerce()
+    test_newest_hip(tmp)
+    test_hip_houdini_version(tmp)
+    test_target_progress(tmp)
+    test_choose_version(tmp)
+    test_frame_runs()
+    print("all checks passed")
+
+
+def test_frame_runs():
+    assert simmer.frame_runs([]) == []
+    assert simmer.frame_runs([1100]) == [(1100, 1100, 1)]
+    assert simmer.frame_runs(list(range(1001, 1151, 2))) == [(1001, 1149, 2)]
+    assert simmer.frame_runs([1002, 1004, 1006, 1009]) == [(1002, 1006, 2), (1009, 1009, 1)]
+    evens = [f for f in range(1001, 1151) if f % 2 == 0]
+    assert simmer.frame_runs(evens) == [(1002, 1150, 2)]
+
+
+def test_choose_version(tmp):
+    root = os.path.join(tmp, "Final")
+
+    def target(version, layer):
+        t = simmer.RenderTarget.__new__(simmer.RenderTarget)
+        t.paths = [os.path.join(root, version, layer, "%s_%s.%d.exr" % (layer, version, f))
+                   for f in (1001, 1002)]
+        return t
+
+    def write(version, layer, frame):
+        folder = os.path.join(root, version, layer)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "%s_%s.%d.exr" % (layer, version, frame)), "w") as f:
+            f.write("x")
+
+    targets = [target("v024", "water"), target("v024", "trunk")]
+    assert simmer.choose_version(targets) == ("v024", "v024")  # nothing on disk yet
+    write("v024", "beauty", 1001)  # another ROP's files: not ours, so a new version
+    assert simmer.choose_version(targets) == ("v024", "v025")
+    write("v025", "water", 1001)  # ours, incomplete: finish it
+    assert simmer.choose_version(targets) == ("v024", "v025")
+    for layer in ("water", "trunk"):
+        for frame in (1001, 1002):
+            write("v025", layer, frame)
+    assert simmer.choose_version(targets) == ("v024", "v026")  # complete: never overwrite
+    assert simmer.with_version("a/v025/x_v025_y.exr", "v025", "v026") == "a/v026/x_v026_y.exr"
+    assert simmer.with_version("a/v0250/x.exr", "v025", "v026") == "a/v0250/x.exr"
+
+
+if __name__ == "__main__":
+    main()
