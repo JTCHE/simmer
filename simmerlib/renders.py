@@ -96,7 +96,6 @@ class RenderTarget(Target):
         self.started_at = None
         self.finished_at = None
         self.last_frame_time = -1.0
-        self.ema = 0.0
         self._last_event = None
 
     def count_on_disk(self):
