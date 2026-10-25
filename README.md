@@ -52,8 +52,9 @@ call "C:\Users\john\Desktop\experiments\simmer\simmer.bat" ^
 | `--step N` | Every Nth frame of the range (sets `f3`). A render only fills the frames that are missing, so `--step 2` then `--step 1` renders the odd frames, then only the even ones. |
 | `--dry-run` | Print the resolved targets and what is already on disk. Cook nothing. |
 | `--allow-existing` | Cook even when a target already has files on disk. Without it simmer refuses (exit 2), so a finished cache is never replaced by accident. Needed to resume a run. |
+| `--log PATH` | File that gets everything Houdini and the renderer print. Its last lines show under the board. Default: `simmer.log` in the temp folder. |
+| `--no-tui` | No full-screen view: the board redraws in place, mixed with the Houdini output. Used on its own when the output is not a console. |
 | `-y` / `--yes` | Launcher only: no pause at the end, so scripts can chain. |
-| `--log PATH` | Launcher only: also write the output to a file. |
 
 ## Render versions
 
@@ -69,6 +70,27 @@ looks at the newest `vNNN` folder on disk next to it:
 It writes the chosen version over the old one in every string parameter under
 the `--render` network (folder and file name), in memory only: the `.hip` is
 not saved. A project keeps one `.bat` that never changes on a version bump.
+
+## Full-screen view
+
+In a console, simmer takes the whole window (the alternate screen, as `less`
+or `htop` do) and repaints it once a second: the board on top, the last lines
+of the log below. Everything Houdini, husk and Python print goes to the log
+file, so nothing can scroll the board away. On exit the console comes back as
+it was, with the result and the log path.
+
+## Files
+
+| File | What it holds |
+| --- | --- |
+| `simmer.bat` | Launcher: picks the Houdini that saved the scene, runs `simmer.py`. |
+| `simmer.py` | Flags and the run order. |
+| `simmerlib/caches.py` | File Cache SOP targets, TOP and ROP cooks. |
+| `simmerlib/renders.py` | USD Render ROP targets, version picking, frames to render. |
+| `simmerlib/scene.py` | Which `.hip` to load, its Houdini version, `--set` and `--frames`. |
+| `simmerlib/display.py` | The board and the full-screen view. |
+| `simmerlib/system.py` | Console modes, sleep, crash dialogs, RAM, VRAM. |
+| `test_simmer.py` | Self-check without Houdini: `python test_simmer.py`. |
 
 ## How progress is measured
 

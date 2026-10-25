@@ -1,0 +1,192 @@
+"""File Cache SOPs: one target per cache, cooked directly or through a TOP network."""
+
+import os
+import time
+
+import hou
+
+
+class Target(object):
+    """One File Cache SOP, and the files it is expected to write."""
+
+    def __init__(self, node):
+        self.node = node
+        self.name = node.name()
+        output = node.parm("sopoutput")
+        start = int(node.parm("f1").eval())
+        end = int(node.parm("f2").eval())
+        step = max(1, int(node.parm("f3").eval()))
+        # A File Cache with Substeps writes one file per sub-frame too.
+        sub = max(1, int(node.parm("substeps").eval())) if node.parm("substeps") else 1
+        self.frames = [f + i / float(sub) for f in range(start, end + 1, step)
+                       for i in range(sub) if f + i / float(sub) <= end]
+        # Resolve every expected path once. sopoutput is frame dependent, so a
+        # per-frame eval is the only honest way to know the name; doing it on
+        # every poll instead would cost a cook of the expression each second.
+        self.paths = [output.evalAtFrame(f) for f in self.frames]
+        self.total = len(self.frames)
+
+        self.done = 0
+        self.started_at = None
+        self.finished_at = None
+        self.last_frame_time = -1.0
+        self.ema = 0.0
+        self._last_event = None
+
+    @property
+    def directory(self):
+        return os.path.dirname(self.paths[0]) if self.paths else ""
+
+    def count_on_disk(self):
+        return sum(1 for p in self.paths if os.path.exists(p))
+
+    def poll(self, now):
+        """Re-count files on disk and update timing. Returns frames gained."""
+        count = self.count_on_disk()
+        gained = count - self.done
+        if gained <= 0:
+            return 0
+        if self._last_event is not None:
+            per_frame = (now - self._last_event) / gained
+            self.last_frame_time = per_frame
+            # Reactive EMA: late pyro frames cost several times an early one,
+            # so a slow-moving average lies about the remaining time.
+            self.ema = per_frame if self.ema == 0 else 0.55 * per_frame + 0.45 * self.ema
+        self._last_event = now
+        if self.started_at is None:
+            self.started_at = now
+        self.done = count
+        if self.done >= self.total:
+            self.finished_at = now
+        return gained
+
+    @property
+    def remaining(self):
+        return max(0, self.total - self.done)
+
+    def eta(self, fallback_per_frame):
+        per_frame = self.ema if self.ema > 0 else fallback_per_frame
+        if per_frame <= 0:
+            return -1.0
+        return self.remaining * per_frame
+
+
+def resolve_nodes(top_path, rop_paths):
+    """Return (top_nodes, rop_nodes): the File Cache SOPs to cook.
+
+    The TOP ones are cooked by PDG, which already knows the dependency order.
+    The ones named with --rop are cooked here, one after the other.
+    """
+    top_nodes = []
+    if top_path:
+        top = hou.node(top_path)
+        if top is None:
+            raise SystemExit("TOP network not found: %s" % top_path)
+        for child in ordered_top_children(top):
+            if child.type().name() != "ropfetch":
+                continue
+            rop = child.parm("roppath").evalAsNode()
+            if rop is None:
+                continue
+            # A File Cache SOP holds its ROP in a child named "render"; a ROP
+            # given directly is used as-is.
+            top_nodes.append(rop.parent() if rop.name() == "render" else rop)
+
+    rop_nodes = []
+    for path in rop_paths:
+        node = hou.node(path)
+        if node is None:
+            raise SystemExit("Cache node not found: %s" % path)
+        rop_nodes.append(node)
+
+    for node in top_nodes + rop_nodes:
+        if node.parm("sopoutput") is None:
+            raise SystemExit("%s has no sopoutput parameter - not a File Cache SOP"
+                             % node.path())
+    return top_nodes, rop_nodes
+
+
+def ordered_top_children(top):
+    """Children of a TOP network sorted by their wiring, inputs first.
+
+    Only the nodes that the output node pulls: cook_top cooks the output node,
+    so a cache wired out of that chain never cooks and must not be watched (or
+    its finished files would make the run refuse to start).
+    """
+    output = top.displayNode()
+    children = [output] if output is not None else [
+        c for c in top.children() if c.type().name() != "localscheduler"]
+    ordered = []
+    seen = set()
+
+    def visit(node):
+        if node.path() in seen:
+            return
+        seen.add(node.path())
+        for parent in node.inputs():
+            if parent is not None and parent.parent() == top:
+                visit(parent)
+        ordered.append(node)
+
+    for child in children:
+        visit(child)
+    return ordered
+
+
+def cook_top(top_path):
+    import pdg
+
+    top = hou.node(top_path)
+    # Cooking the network itself generates nothing. The output node is what the
+    # Cook button drives, and cooking it pulls the whole chain behind it.
+    node = top.displayNode() if top.isNetwork() else top
+    if node is None:
+        raise SystemExit("%s has no output node to cook" % top_path)
+
+    node.cookWorkItems(block=True)
+
+    # cookWorkItems comes back while work items that the scheduler runs out of
+    # process are still writing their caches. Leaving at that point orphans
+    # them: the launcher reports success, and the frames keep appearing for
+    # minutes afterwards with nobody watching.
+    context = top.getPDGGraphContext()
+    while context is not None and context.cooking:
+        time.sleep(1.0)
+
+    failed = [w for w in all_work_items(top)
+              if w.state == pdg.workItemState.CookedFail]
+    if failed:
+        raise RuntimeError("%d work item(s) failed - see the log above" % len(failed))
+
+
+def all_work_items(top):
+    items = []
+    for node in top.children():
+        try:
+            items.extend(node.getPDGNode().workItems)
+        except Exception:
+            pass
+    return items
+
+
+def cook_rops(targets):
+    for target in targets:
+        missing = [f for f, p in zip(target.frames, target.paths)
+                   if not os.path.exists(p)]
+        if not missing:
+            continue
+        render = target.node.node("render") or target.node
+        load = target.node.parm("loadfromdisk")
+        was_loading = load.eval()
+        load.set(0)
+        step = max(1, int(target.node.parm("f3").eval()))
+        if target.node.parm("substeps"):
+            step = step / float(max(1, int(target.node.parm("substeps").eval())))
+        try:
+            render.render(frame_range=(missing[0], target.frames[-1], step),
+                          ignore_inputs=False)
+        finally:
+            # Load the files just written: a later target that reads this cache
+            # must not recook it live (Cloth_Sim rebuilt its collider at every
+            # substep, 6x slower).
+            load.set(was_loading)

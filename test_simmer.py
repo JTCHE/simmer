@@ -14,29 +14,29 @@ sys.modules.setdefault("hou", types.ModuleType("hou"))
 sys.modules["hou"].OperationFailed = type("OperationFailed", (Exception,), {})
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import simmer  # noqa: E402
+from simmerlib import caches, display, renders, scene  # noqa: E402
 
 
 def test_fmt_duration():
-    assert simmer.fmt_duration(-1) == "--"
-    assert simmer.fmt_duration(45) == "45s"
-    assert simmer.fmt_duration(90) == "1m30s"
-    assert simmer.fmt_duration(3725) == "1h02m"
+    assert display.fmt_duration(-1) == "--"
+    assert display.fmt_duration(45) == "45s"
+    assert display.fmt_duration(90) == "1m30s"
+    assert display.fmt_duration(3725) == "1h02m"
 
 
 def test_make_bar():
-    assert simmer.make_bar(0.0, 10) == simmer.BAR_EMPTY * 10
-    assert simmer.make_bar(1.0, 10) == simmer.BAR_FILL * 10
-    assert simmer.make_bar(0.5, 10) == simmer.BAR_FILL * 5 + simmer.BAR_EMPTY * 5
+    assert display.make_bar(0.0, 10) == display.BAR_EMPTY * 10
+    assert display.make_bar(1.0, 10) == display.BAR_FILL * 10
+    assert display.make_bar(0.5, 10) == display.BAR_FILL * 5 + display.BAR_EMPTY * 5
     # Out of range must not produce a bar of the wrong width.
-    assert len(simmer.make_bar(2.0, 10)) == 10
-    assert len(simmer.make_bar(-1.0, 10, tick=3)) == 10
+    assert len(display.make_bar(2.0, 10)) == 10
+    assert len(display.make_bar(-1.0, 10, tick=3)) == 10
 
 
 def test_coerce():
-    assert simmer.coerce("8") == 8
-    assert simmer.coerce("0.02") == 0.02
-    assert simmer.coerce("custom") == "custom"
+    assert scene.coerce("8") == 8
+    assert scene.coerce("0.02") == 0.02
+    assert scene.coerce("custom") == "custom"
 
 
 def test_newest_hip(tmp):
@@ -45,27 +45,27 @@ def test_newest_hip(tmp):
     for path, mtime in ((a, 1000), (b, 2000)):
         open(path, "w").close()
         os.utime(path, (mtime, mtime))
-    assert simmer.newest_hip(tmp) == b
-    assert simmer.newest_hip(a) == a
+    assert scene.newest_hip(tmp) == b
+    assert scene.newest_hip(a) == a
     # The override copy simmer saves must never be picked as the scene.
-    copy = os.path.join(tmp, simmer.OVERRIDE_PREFIX + "scene_v002.hip")
+    copy = os.path.join(tmp, scene.OVERRIDE_PREFIX + "scene_v002.hip")
     open(copy, "w").close()
     os.utime(copy, (3000, 3000))
-    assert simmer.newest_hip(tmp) == b
+    assert scene.newest_hip(tmp) == b
 
 
 def test_hip_houdini_version(tmp):
     hip = os.path.join(tmp, "versioned.hip")
     with open(hip, "wb") as handle:
         handle.write(b"070707\x00junk\nset -g _HIP_SAVEVERSION = '21.0.829'\nmore")
-    assert simmer.hip_houdini_version(hip) == "21.0.829"
+    assert scene.hip_houdini_version(hip) == "21.0.829"
     blank = os.path.join(tmp, "blank.hip")
     open(blank, "w").close()
-    assert simmer.hip_houdini_version(blank) is None
-    assert simmer.hip_houdini_version(os.path.join(tmp, "missing.hip")) is None
+    assert scene.hip_houdini_version(blank) is None
+    assert scene.hip_houdini_version(os.path.join(tmp, "missing.hip")) is None
 
 
-class FakeTarget(simmer.Target):
+class FakeTarget(caches.Target):
     """A Target built from a list of paths instead of from a Houdini node."""
 
     def __init__(self, paths):
@@ -130,7 +130,7 @@ def test_cook_rops_restores_load(tmp):
     node = Node()
     target = types.SimpleNamespace(node=node, frames=[1, 2],
                                    paths=[os.path.join(tmp, "missing%d" % i) for i in range(2)])
-    simmer.cook_rops([target])
+    caches.cook_rops([target])
     assert node.load_during_render == 0
     assert node.parm("loadfromdisk").eval() == 1
 
@@ -152,7 +152,7 @@ def test_ordered_top_children_skips_unwired():
     out = Node("out", top, [trail])
     top.children = lambda: [cloth, aura, trail, out]
     top.displayNode = lambda: out
-    assert [n.name for n in simmer.ordered_top_children(top)] == ["aura", "trail", "out"]
+    assert [n.name for n in caches.ordered_top_children(top)] == ["aura", "trail", "out"]
 
 
 def main():
@@ -171,19 +171,19 @@ def main():
 
 
 def test_frame_runs():
-    assert simmer.frame_runs([]) == []
-    assert simmer.frame_runs([1100]) == [(1100, 1100, 1)]
-    assert simmer.frame_runs(list(range(1001, 1151, 2))) == [(1001, 1149, 2)]
-    assert simmer.frame_runs([1002, 1004, 1006, 1009]) == [(1002, 1006, 2), (1009, 1009, 1)]
+    assert renders.frame_runs([]) == []
+    assert renders.frame_runs([1100]) == [(1100, 1100, 1)]
+    assert renders.frame_runs(list(range(1001, 1151, 2))) == [(1001, 1149, 2)]
+    assert renders.frame_runs([1002, 1004, 1006, 1009]) == [(1002, 1006, 2), (1009, 1009, 1)]
     evens = [f for f in range(1001, 1151) if f % 2 == 0]
-    assert simmer.frame_runs(evens) == [(1002, 1150, 2)]
+    assert renders.frame_runs(evens) == [(1002, 1150, 2)]
 
 
 def test_choose_version(tmp):
     root = os.path.join(tmp, "Final")
 
     def target(version, layer):
-        t = simmer.RenderTarget.__new__(simmer.RenderTarget)
+        t = renders.RenderTarget.__new__(renders.RenderTarget)
         t.paths = [os.path.join(root, version, layer, "%s_%s.%d.exr" % (layer, version, f))
                    for f in (1001, 1002)]
         return t
@@ -195,17 +195,17 @@ def test_choose_version(tmp):
             f.write("x")
 
     targets = [target("v024", "water"), target("v024", "trunk")]
-    assert simmer.choose_version(targets) == ("v024", "v024")  # nothing on disk yet
+    assert renders.choose_version(targets) == ("v024", "v024")  # nothing on disk yet
     write("v024", "beauty", 1001)  # another ROP's files: not ours, so a new version
-    assert simmer.choose_version(targets) == ("v024", "v025")
+    assert renders.choose_version(targets) == ("v024", "v025")
     write("v025", "water", 1001)  # ours, incomplete: finish it
-    assert simmer.choose_version(targets) == ("v024", "v025")
+    assert renders.choose_version(targets) == ("v024", "v025")
     for layer in ("water", "trunk"):
         for frame in (1001, 1002):
             write("v025", layer, frame)
-    assert simmer.choose_version(targets) == ("v024", "v026")  # complete: never overwrite
-    assert simmer.with_version("a/v025/x_v025_y.exr", "v025", "v026") == "a/v026/x_v026_y.exr"
-    assert simmer.with_version("a/v0250/x.exr", "v025", "v026") == "a/v0250/x.exr"
+    assert renders.choose_version(targets) == ("v024", "v026")  # complete: never overwrite
+    assert renders.with_version("a/v025/x_v025_y.exr", "v025", "v026") == "a/v026/x_v026_y.exr"
+    assert renders.with_version("a/v0250/x.exr", "v025", "v026") == "a/v0250/x.exr"
 
 
 if __name__ == "__main__":
