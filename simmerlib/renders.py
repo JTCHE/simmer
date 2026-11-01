@@ -63,6 +63,10 @@ def product_names(rop, frame):
         attr = stage.GetPrimAtPath(target).GetAttribute("productName")
         # The name is time-sampled ($F4 in it): a Get() at the default time is None.
         name = attr.Get(frame) if attr else None
+        # With "Render all frames with a single process" the name keeps a
+        # literal $F4 for husk to expand; expand it here the same way.
+        if name and "$" in str(name):
+            name = hou.text.expandStringAtFrame(str(name), frame)
         if name:
             names.append(os.path.normpath(str(name)))
     if not names:
