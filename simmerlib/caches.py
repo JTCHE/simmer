@@ -159,12 +159,33 @@ def all_work_items(top):
     return items
 
 
-def cook_rops(targets):
+def resume_point(frames, missing_first):
+    """Where a stopped sim restarts: (restart frame or None, first frame to cook).
+
+    The last file on disk may be cut off by the stop, so the sim restarts from
+    the file before it and cooks the last one again. With fewer than two files
+    on disk there is nothing safe to restart from: cook from the first frame.
+    """
+    index = frames.index(missing_first)
+    if index < 2:
+        return None, frames[0]
+    return frames[index - 2], frames[index - 1]
+
+
+def cook_rops(targets, resume_parm=None):
     for target in targets:
         missing = [f for f, p in zip(target.frames, target.paths)
                    if not os.path.exists(p)]
         if not missing:
             continue
+        first = missing[0]
+        if resume_parm:
+            restart, first = resume_point(target.frames, missing[0])
+            parm = hou.parm(resume_parm)
+            if parm is None:
+                raise SystemExit("--resume-parm not found: %s" % resume_parm)
+            parm.set(restart or 0)
+            print("  %s = %s, cooking from frame %s" % (resume_parm, restart or 0, first))
         render = target.node.node("render") or target.node
         load = target.node.parm("loadfromdisk")
         was_loading = load.eval()
@@ -173,7 +194,7 @@ def cook_rops(targets):
         if target.node.parm("substeps"):
             step = step / float(max(1, int(target.node.parm("substeps").eval())))
         try:
-            render.render(frame_range=(missing[0], target.frames[-1], step),
+            render.render(frame_range=(first, target.frames[-1], step),
                           ignore_inputs=False)
         finally:
             # Load the files just written: a later target that reads this cache

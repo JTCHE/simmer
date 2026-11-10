@@ -85,6 +85,12 @@ def parse_args(argv):
                         help="Render N frames of each render ROP in turn, so all "
                              "layers grow together (1 = one frame of each). "
                              "Default 0: each ROP end to end, one after the other.")
+    parser.add_argument("--resume-parm", default=None, metavar="PARM",
+                        help="Sim restart frame parameter, e.g. a solver's "
+                             "resume_frame. On a resume of a --rop cache, "
+                             "simmer sets it to the last complete file on disk "
+                             "(the last one may be cut off) and cooks from the "
+                             "frame after it. 0 when it starts from scratch.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Resolve and print the targets, cook nothing.")
     parser.add_argument("--allow-existing", action="store_true",
@@ -203,7 +209,7 @@ def main(argv):
         if args.top:
             cook_top(args.top)
         if rop_targets:
-            cook_rops(rop_targets)
+            cook_rops(rop_targets, args.resume_parm)
         if render_targets:
             cook_renders(render_targets, args.interleave)
     except KeyboardInterrupt:

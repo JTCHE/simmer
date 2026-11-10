@@ -130,6 +130,15 @@ def test_cook_rops_restores_load(tmp):
     assert node.parm("loadfromdisk").eval() == 1
 
 
+def test_resume_point():
+    frames = [962, 963, 964, 965, 966]
+    # Nothing or one file on disk: start over.
+    assert caches.resume_point(frames, 962) == (None, 962)
+    assert caches.resume_point(frames, 963) == (None, 962)
+    # 962-964 on disk, 964 may be cut off: restart from 963, cook 964 again.
+    assert caches.resume_point(frames, 965) == (963, 964)
+
+
 def test_ordered_top_children_skips_unwired():
     # A cache wired out of the output chain never cooks, so it is not watched.
     class Node:
@@ -154,6 +163,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="simmer_test_")
     test_ordered_top_children_skips_unwired()
     test_cook_rops_restores_load(tmp)
+    test_resume_point()
     test_fmt_duration()
     test_make_bar()
     test_coerce()
