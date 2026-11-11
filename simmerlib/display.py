@@ -48,6 +48,13 @@ def fmt_eta(seconds):
     return "ETA %s (%s %s)" % (fmt_duration(seconds), end.strftime("%a"), end.strftime("%H:%M"))
 
 
+def frame_line(target, frame):
+    """'09:12:41  Main_Water  frame 1004  2m29s': which frame landed, and its cost."""
+    label = "%d" % frame if frame == int(frame) else "%g" % frame
+    return "%s  %s  frame %s  %s" % (time.strftime("%H:%M:%S"), target.name, label,
+                                     fmt_duration(target.last_frame_time))
+
+
 def make_bar(fraction, width, colour=CYAN):
     """A bar of exactly `width` cells: the done part in `colour`, the rest dim."""
     filled = int(round(width * max(0.0, min(1.0, fraction))))
@@ -77,7 +84,8 @@ class Board(object):
         # Frames already on disk are not work done by this run: without this
         # baseline they made the time per frame, and so the ETA, far too low.
         for target in targets:
-            target.done = target.count_on_disk()
+            target.seen = set(target.frames_on_disk())
+            target.done = len(target.seen)
             target.baseline = target.done
             if target.done >= target.total:
                 target.finished_at = self.started_at
@@ -96,6 +104,10 @@ class Board(object):
         for target in self.targets:
             if target.poll(now):
                 self.last_gainer = target
+                if self.screen is not None:
+                    # Goes to the log, so the tail under the board lists each frame.
+                    for frame in target.new_frames:
+                        print(frame_line(target, frame))
 
         done_total = sum(t.done for t in self.targets)
         grand_total = sum(t.total for t in self.targets)

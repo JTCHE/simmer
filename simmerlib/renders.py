@@ -102,9 +102,9 @@ class RenderTarget(Target):
         self.last_frame_time = -1.0
         self._last_event = None
 
-    def count_on_disk(self):
+    def exists(self, path):
         # An empty file is a frame that husk opened and never wrote.
-        return sum(1 for p in self.paths if frame_on_disk(p))
+        return frame_on_disk(path)
 
     def version(self):
         """(render root, version folder name) of the main product, or None."""

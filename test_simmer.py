@@ -100,7 +100,9 @@ def test_target_progress(tmp):
     open(paths[2], "w").close()
     open(paths[3], "w").close()
     assert target.poll(130.0) == 2
+    assert target.new_frames == [2, 3]
     assert target.last_frame_time == 5.0
+    assert display.frame_line(target, 3).endswith("fake  frame 3  5s")
     assert target.remaining == 0
     assert target.finished_at == 130.0
 

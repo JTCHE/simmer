@@ -36,12 +36,26 @@ class Target(object):
     def directory(self):
         return os.path.dirname(self.paths[0]) if self.paths else ""
 
+    def exists(self, path):
+        return os.path.exists(path)
+
+    def frames_on_disk(self):
+        return [f for f, p in zip(self.frames, self.paths) if self.exists(p)]
+
     def count_on_disk(self):
-        return sum(1 for p in self.paths if os.path.exists(p))
+        return len(self.frames_on_disk())
 
     def poll(self, now):
-        """Re-count files on disk and update timing. Returns frames gained."""
-        count = self.count_on_disk()
+        """Re-count files on disk and update timing. Returns frames gained.
+
+        new_frames lists the frames that appeared since the last poll, so the
+        board can log which frames were written, not only how many.
+        """
+        on_disk = self.frames_on_disk()
+        seen = getattr(self, "seen", set())
+        self.new_frames = [f for f in on_disk if f not in seen]
+        self.seen = set(on_disk)
+        count = len(on_disk)
         gained = count - self.done
         if gained <= 0:
             return 0

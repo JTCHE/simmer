@@ -81,6 +81,9 @@ of the log below. Everything Houdini, husk and Python print goes to the log
 file, so nothing can scroll the board away. On exit the console comes back as
 it was, with the result and the log path.
 
+Each frame that lands adds one line to the log, such as
+`09:12:41  Main_Water  frame 1004  2m29s`: which frame, and how long it took.
+
 ## Files
 
 | File | What it holds |
