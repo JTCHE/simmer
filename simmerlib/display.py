@@ -177,7 +177,7 @@ class Board(object):
 
 
 class Screen(object):
-    """The full-screen view: the board on top, the tail of the log below.
+    """The full-screen view: the board on top, the tail of the log below, newest line first.
 
     Everything Houdini, husk and Python print goes to the log file instead of
     the console (file descriptors 1 and 2 and the Windows std handles are
@@ -259,7 +259,8 @@ class Screen(object):
             line = ESCAPE.sub("", line).split("\r")[-1].rstrip()
             if line.strip() and not line.lstrip().startswith(self.LOG_NOISE):
                 lines.append(line[:width])
-        return lines[-count:]
+        # Newest line on top, older lines below it.
+        return lines[-count:][::-1]
 
     def draw(self, header, board_lines):
         size = self.size()
