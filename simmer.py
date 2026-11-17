@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -97,6 +98,10 @@ def parse_args(argv):
                         help="Cook even when a target already has files on disk. "
                              "Without it, simmer refuses, so a finished cache is "
                              "never replaced by accident.")
+    parser.add_argument("--follow", default=None, metavar="COMMAND",
+                        help="Command to run beside the cook at low priority, "
+                             "e.g. a live playblast that reads finished frames. "
+                             "Stopped when the cook ends.")
     args = parser.parse_args(argv)
     if args.frames is not None:
         if len(args.frames) > 2:
@@ -105,6 +110,15 @@ def parse_args(argv):
     if not args.top and not args.rop and not args.render:
         parser.error("give --top, --rop or --render")
     return args
+
+
+def start_follower(command):
+    """Start the --follow command at below-normal priority, so it never slows the cook."""
+    if not command:
+        return None
+    lowPriority = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+    return subprocess.Popen(command, shell=True, creationflags=lowPriority,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main(argv):
@@ -203,6 +217,7 @@ def main(argv):
     watcher = threading.Thread(target=watch, args=(board, stop), daemon=True)
     watcher.start()
 
+    follower = start_follower(args.follow)
     status = 0
     failure = None
     try:
@@ -222,6 +237,12 @@ def main(argv):
     finally:
         stop.set()
         watcher.join(timeout=5.0)
+        if follower is not None:
+            # Give it time to show the last frames, then stop it.
+            try:
+                follower.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                follower.terminate()
         if screen is not None:
             screen.close()
             if status == EXIT_INTERRUPTED:
