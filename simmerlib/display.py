@@ -76,7 +76,7 @@ class Board(object):
         self.started_at = time.time()
         # Time spent by earlier runs of the same job, so "elapsed" survives a resume.
         self.state_path = state_path
-        self.previous_elapsed = load_previous_elapsed(state_path, header)
+        self.previous_elapsed, self.previous_frames = load_previous_run(state_path, header)
         self.state_saved_at = 0.0
         self.lines_drawn = 0
         self.tick = 0
@@ -99,7 +99,9 @@ class Board(object):
         if not self.state_path or (not force and now - self.state_saved_at < 30):
             return
         self.state_saved_at = now
-        state = {"header": self.header, "elapsed": self.previous_elapsed + now - self.started_at}
+        done_here = sum(t.done - getattr(t, "baseline", 0) for t in self.targets)
+        state = {"header": self.header, "elapsed": self.previous_elapsed + now - self.started_at,
+                 "frames": self.previous_frames + done_here}
         try:
             with open(self.state_path, "w", encoding="utf-8") as handle:
                 json.dump(state, handle)
@@ -133,7 +135,10 @@ class Board(object):
         # rates counts the same hour once per target when targets take turns
         # (--interleave) or cook in parallel (TOP): 6 layers showed 19 h for 3.
         remaining = sum(t.remaining for t in self.targets)
-        eta = remaining * elapsed / done_here if done_here else -1.0
+        # Earlier runs of the same job count too, so a resume starts with a real ETA.
+        frames_timed = self.previous_frames + done_here
+        time_spent = self.previous_elapsed + elapsed
+        eta = remaining * time_spent / frames_timed if frames_timed else -1.0
 
         # The rest of the row after the bar: "  100.0%  75/75  took 1h02m" at most.
         bar_width = max(10, min(48, width - self.name_width - 40))
@@ -335,11 +340,13 @@ def watch(board, stop_event, interval=1.0):
         pass
 
 
-def load_previous_elapsed(state_path, header):
-    """Seconds spent by earlier runs with the same header (same hip and targets), else 0."""
+def load_previous_run(state_path, header):
+    """(seconds, frames cooked) by earlier runs with the same header (same hip and targets), else (0, 0)."""
     try:
         with open(state_path, encoding="utf-8") as handle:
             state = json.load(handle)
     except (OSError, TypeError, ValueError):
-        return 0.0
-    return float(state.get("elapsed", 0.0)) if state.get("header") == header else 0.0
+        return 0.0, 0
+    if state.get("header") != header:
+        return 0.0, 0
+    return float(state.get("elapsed", 0.0)), int(state.get("frames", 0))

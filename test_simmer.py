@@ -134,14 +134,15 @@ def test_cook_rops_restores_load(tmp):
 
 
 def test_previous_elapsed_survives_a_resume():
-    from simmerlib.display import Board, load_previous_elapsed
+    from simmerlib.display import Board, load_previous_run
     path = os.path.join(tempfile.mkdtemp(), "run.log.state.json")
-    assert load_previous_elapsed(path, "job") == 0.0
+    assert load_previous_run(path, "job") == (0.0, 0)
     board = Board([], "job", None, path)
     board.started_at -= 100
     board.save_state(time.time(), force=True)
-    assert 99 < load_previous_elapsed(path, "job") < 102
-    assert load_previous_elapsed(path, "other job") == 0.0
+    seconds, frames = load_previous_run(path, "job")
+    assert 99 < seconds < 102 and frames == 0
+    assert load_previous_run(path, "other job") == (0.0, 0)
 
 
 def test_resume_point():
