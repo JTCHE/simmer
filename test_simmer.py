@@ -8,6 +8,7 @@ to check the arithmetic and the formatting, not Houdini.
 import os
 import sys
 import tempfile
+import time
 import types
 
 sys.modules.setdefault("hou", types.ModuleType("hou"))
@@ -130,6 +131,17 @@ def test_cook_rops_restores_load(tmp):
     caches.cook_rops([target])
     assert node.load_during_render == 0
     assert node.parm("loadfromdisk").eval() == 1
+
+
+def test_previous_elapsed_survives_a_resume():
+    from simmerlib.display import Board, load_previous_elapsed
+    path = os.path.join(tempfile.mkdtemp(), "run.log.state.json")
+    assert load_previous_elapsed(path, "job") == 0.0
+    board = Board([], "job", None, path)
+    board.started_at -= 100
+    board.save_state(time.time(), force=True)
+    assert 99 < load_previous_elapsed(path, "job") < 102
+    assert load_previous_elapsed(path, "other job") == 0.0
 
 
 def test_resume_point():

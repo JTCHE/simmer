@@ -212,7 +212,8 @@ def main(argv):
     if sys.stdout.isatty() and not args.no_tui:
         screen = Screen(args.log or os.path.join(tempfile.gettempdir(), "simmer.log"))
     header = "%s  %d targets" % (os.path.basename(args.hip), len(targets))
-    board = Board(targets, header, screen)
+    state_path = (screen.log_path + ".state.json") if screen is not None else None
+    board = Board(targets, header, screen, state_path)
     stop = threading.Event()
     watcher = threading.Thread(target=watch, args=(board, stop), daemon=True)
     watcher.start()
@@ -253,7 +254,8 @@ def main(argv):
 
     done = sum(t.done for t in targets)
     total = sum(t.total for t in targets)
-    elapsed = time.time() - board.started_at
+    board.save_state(time.time(), force=True)
+    elapsed = board.previous_elapsed + time.time() - board.started_at
     print("  %d/%d frames in %s" % (done, total, fmt_duration(elapsed)))
     if status == 0 and done < total:
         # The cook can report success while writing other files than the ones

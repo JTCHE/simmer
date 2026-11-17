@@ -1,6 +1,7 @@
 """What a person sees: the progress board, and the full-screen view around it."""
 
 import ctypes
+import json
 import datetime
 import os
 import re
@@ -68,11 +69,15 @@ class Board(object):
     full screen through a Screen, or in place under the text already printed.
     """
 
-    def __init__(self, targets, header, screen=None):
+    def __init__(self, targets, header, screen=None, state_path=None):
         self.targets = targets
         self.header = header
         self.screen = screen
         self.started_at = time.time()
+        # Time spent by earlier runs of the same job, so "elapsed" survives a resume.
+        self.state_path = state_path
+        self.previous_elapsed = load_previous_elapsed(state_path, header)
+        self.state_saved_at = 0.0
         self.lines_drawn = 0
         self.tick = 0
         self.vram = (-1.0, -1.0)
@@ -89,6 +94,17 @@ class Board(object):
             target.baseline = target.done
             if target.done >= target.total:
                 target.finished_at = self.started_at
+
+    def save_state(self, now, force=False):
+        if not self.state_path or (not force and now - self.state_saved_at < 30):
+            return
+        self.state_saved_at = now
+        state = {"header": self.header, "elapsed": self.previous_elapsed + now - self.started_at}
+        try:
+            with open(self.state_path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+        except OSError:
+            pass
 
     def _row(self, mark, label, done, total, extra, bar_width, colour, bold=False):
         fraction = done / float(total) if total else 0.0
@@ -151,7 +167,8 @@ class Board(object):
         # nvidia-smi costs a process launch, so read it every fifth tick only.
         if self.tick % 5 == 0:
             self.vram = get_vram_gb()
-        status = ["elapsed %s" % fmt_duration(elapsed), fmt_eta(eta)]
+        self.save_state(now)
+        status = ["elapsed %s" % fmt_duration(self.previous_elapsed + elapsed), fmt_eta(eta)]
         if ram_total > 0:
             status.append("RAM %.0f/%.0f GB" % (ram_used, ram_total))
         if self.vram[1] > 0:
@@ -198,8 +215,11 @@ class Screen(object):
             kernel32 = ctypes.windll.kernel32
             self.old_cp = kernel32.GetConsoleOutputCP()
             kernel32.SetConsoleOutputCP(65001)
-        # One log per run: the tail must show this run, not an older one.
-        self.log = open(self.log_path, "w", encoding="utf-8", errors="replace", buffering=1)
+        # The log keeps earlier runs, so a resume still shows the frames cooked before it.
+        resumed = os.path.isfile(self.log_path) and os.path.getsize(self.log_path) > 0
+        self.log = open(self.log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+        if resumed:
+            self.log.write("%s  resumed\n" % datetime.datetime.now().strftime("%H:%M:%S"))
         sys.stdout.flush()
         sys.stderr.flush()
         self.saved = (os.dup(1), os.dup(2), sys.stdout, sys.stderr)
@@ -313,3 +333,13 @@ def watch(board, stop_event, interval=1.0):
         board.render()
     except Exception:
         pass
+
+
+def load_previous_elapsed(state_path, header):
+    """Seconds spent by earlier runs with the same header (same hip and targets), else 0."""
+    try:
+        with open(state_path, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, TypeError, ValueError):
+        return 0.0
+    return float(state.get("elapsed", 0.0)) if state.get("header") == header else 0.0
