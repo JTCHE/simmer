@@ -321,8 +321,8 @@ class Screen(object):
         room = size.lines - len(top) - len(board_lines) - len(log_head) - 1
         tail = ["   " + DIM + line + RESET for line in self.log_tail(room - (1 if live_line else 0), width - 3)]
         if live_line:
-            # The cooking frame on top, bright, above the frames already written.
-            tail.insert(0, "   " + BOLD + live_line[:width - 3] + RESET)
+            # The cooking frame on top, above the frames already written.
+            tail.insert(0, "   " + live_line[:width - 3])
         lines = (top + board_lines + log_head + tail)[:size.lines - 1]
         self.console.write("\033[H" + "".join(line + "\033[K\n" for line in lines) + "\033[J")
         self.console.flush()
