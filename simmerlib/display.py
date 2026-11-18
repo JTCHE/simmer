@@ -76,7 +76,7 @@ class Board(object):
         self.started_at = time.time()
         # Time spent by earlier runs of the same job, so "elapsed" survives a resume.
         self.state_path = state_path
-        self.previous_elapsed, self.previous_frames = load_previous_run(state_path, header)
+        self.previous_elapsed, self.previous_frames = load_previous_run(state_path, header, screen.log_path if screen is not None else None)
         self.state_saved_at = 0.0
         self.lines_drawn = 0
         self.tick = 0
@@ -340,13 +340,41 @@ def watch(board, stop_event, interval=1.0):
         pass
 
 
-def load_previous_run(state_path, header):
-    """(seconds, frames cooked) by earlier runs with the same header (same hip and targets), else (0, 0)."""
+def parse_duration(text):
+    """Seconds in a frame time such as "41m32s", "16s" or "1h02m"; None for "--" or anything else."""
+    match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", text)
+    if not match or not any(match.groups()):
+        return None
+    hours, minutes, seconds = (int(group or 0) for group in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def load_logged_frames(log_path):
+    """(seconds, frames) summed from the frame lines of a simmer log, else (0, 0)."""
+    total, frames = 0.0, 0
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) >= 5 and parts[2] == "frame":
+                    seconds = parse_duration(parts[4])
+                    if seconds is not None:
+                        total += seconds
+                        frames += 1
+    except (OSError, TypeError):
+        return 0.0, 0
+    return total, frames
+
+
+def load_previous_run(state_path, header, log_path=None):
+    """(seconds, frames cooked) by earlier runs with the same header (same hip and targets).
+    Without a matching state file, the frame times written in the log are used, so a resume
+    of a log whose state file was lost still starts with a real ETA."""
     try:
         with open(state_path, encoding="utf-8") as handle:
             state = json.load(handle)
+        if state.get("header") == header:
+            return float(state.get("elapsed", 0.0)), int(state.get("frames", 0))
     except (OSError, TypeError, ValueError):
-        return 0.0, 0
-    if state.get("header") != header:
-        return 0.0, 0
-    return float(state.get("elapsed", 0.0)), int(state.get("frames", 0))
+        pass
+    return load_logged_frames(log_path) if log_path else (0.0, 0)

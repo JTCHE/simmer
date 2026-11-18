@@ -187,6 +187,7 @@ def main():
     test_target_progress(tmp)
     test_choose_version(tmp)
     test_frame_runs()
+    test_previous_run_falls_back_to_log_frame_times()
     test_interleave(tmp)
     print("all checks passed")
 
@@ -253,6 +254,23 @@ def test_choose_version(tmp):
     assert renders.choose_version(targets) == ("v024", "v026")  # complete: never overwrite
     assert renders.with_version("a/v025/x_v025_y.exr", "v025", "v026") == "a/v026/x_v026_y.exr"
     assert renders.with_version("a/v0250/x.exr", "v025", "v026") == "a/v0250/x.exr"
+
+
+
+def test_previous_run_falls_back_to_log_frame_times():
+    from simmerlib.display import load_previous_run, parse_duration
+    assert parse_duration("41m32s") == 2492
+    assert parse_duration("16s") == 16
+    assert parse_duration("1h02m") == 3720
+    assert parse_duration("--") is None
+    folder = tempfile.mkdtemp()
+    log = os.path.join(folder, "run.log")
+    lines = ["01:24:31  FLIP_Water  frame 977  --", "01:34:09  FLIP_Water  frame 978  9m38s",
+             "01:45:51  FLIP_Water  frame 979  11m41s", "08:19:20  resumed"]
+    with open(log, "w", encoding="utf-8") as handle:
+        handle.write(chr(10).join(lines) + chr(10))
+    assert load_previous_run(log + ".state.json", "job", log) == (578 + 701, 2)
+    assert load_previous_run(log + ".state.json", "job") == (0.0, 0)
 
 
 if __name__ == "__main__":
