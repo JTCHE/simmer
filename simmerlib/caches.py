@@ -186,6 +186,16 @@ def resume_point(frames, missing_first):
     return frames[index - 2], frames[index - 1]
 
 
+# What the cook is doing now, for the live line of the board: the scene loads
+# until the first PreFrame event, then each PreFrame starts a frame's timer.
+PROCESS_STARTED_AT = time.time()
+current = {"target": None, "frame": None, "started_at": None}
+
+
+def frame_started(target, frame):
+    current.update(target=target, frame=frame, started_at=time.time())
+
+
 def cook_rops(targets, resume_parm=None):
     for target in targets:
         missing = [f for f, p in zip(target.frames, target.paths)
@@ -207,6 +217,14 @@ def cook_rops(targets, resume_parm=None):
         step = max(1, int(target.node.parm("f3").eval()))
         if target.node.parm("substeps"):
             step = step / float(max(1, int(target.node.parm("substeps").eval())))
+        def on_event(rop, event, event_time, target=target):
+            if event == hou.ropRenderEventType.PreFrame:
+                frame_started(target, hou.timeToFrame(event_time))
+
+        # Not every node that renders is a ROP (a test double, an old File Cache): no live timer then.
+        tracked = hasattr(render, "addRenderEventCallback")
+        if tracked:
+            render.addRenderEventCallback(on_event)
         try:
             render.render(frame_range=(first, target.frames[-1], step),
                           ignore_inputs=False)
@@ -215,3 +233,5 @@ def cook_rops(targets, resume_parm=None):
             # must not recook it live (Cloth_Sim rebuilt its collider at every
             # substep, 6x slower).
             load.set(was_loading)
+            if tracked:
+                render.removeRenderEventCallback(on_event)

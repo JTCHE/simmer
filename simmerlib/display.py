@@ -181,9 +181,27 @@ class Board(object):
         rows.append("    " + DIM + "   ".join(status) + RESET)
         return rows
 
+    def live_line(self):
+        """'09:31:07  FLIP_Water  frame 1000  4m12s ...': the frame cooking now and its running time.
+
+        Before the first frame starts, the time since launch is scene init
+        (loading the hip, and a checkpoint on a resume)."""
+        try:
+            from . import caches
+        except ImportError:
+            return None
+        now = time.time()
+        current = caches.current
+        if current["started_at"] is None:
+            return "%s  scene init  %s" % (time.strftime("%H:%M:%S"), fmt_duration(now - caches.PROCESS_STARTED_AT))
+        frame = current["frame"]
+        label = "%d" % round(frame) if abs(frame - round(frame)) < 1e-4 else "%g" % frame
+        return "%s  %s  frame %s  %s ..." % (time.strftime("%H:%M:%S"), current["target"].name, label,
+                                            fmt_duration(now - current["started_at"]))
+
     def render(self):
         if self.screen is not None:
-            self.screen.draw(self.header, self.lines(self.screen.size().columns - 1))
+            self.screen.draw(self.header, self.lines(self.screen.size().columns - 1), self.live_line())
         else:
             columns = os.get_terminal_size().columns if sys.stdout.isatty() else 120
             lines = [""] + self.lines(columns - 1) + [""]
@@ -287,7 +305,7 @@ class Screen(object):
         # Newest line on top, older lines below it.
         return lines[-count:][::-1]
 
-    def draw(self, header, board_lines):
+    def draw(self, header, board_lines, live_line=None):
         size = self.size()
         width = size.columns - 1
         clock = time.strftime("%H:%M:%S")
@@ -301,7 +319,10 @@ class Screen(object):
         log_head = ["", " %slog%s  %s%s%s" % (BOLD, RESET, DIM, path, RESET),
                     " " + DIM + "─" * (width - 1) + RESET]
         room = size.lines - len(top) - len(board_lines) - len(log_head) - 1
-        tail = ["   " + DIM + line + RESET for line in self.log_tail(room, width - 3)]
+        tail = ["   " + DIM + line + RESET for line in self.log_tail(room - (1 if live_line else 0), width - 3)]
+        if live_line:
+            # The cooking frame on top, bright, above the frames already written.
+            tail.insert(0, "   " + BOLD + live_line[:width - 3] + RESET)
         lines = (top + board_lines + log_head + tail)[:size.lines - 1]
         self.console.write("\033[H" + "".join(line + "\033[K\n" for line in lines) + "\033[J")
         self.console.flush()
