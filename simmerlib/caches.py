@@ -59,8 +59,12 @@ class Target(object):
         gained = count - self.done
         if gained <= 0:
             return 0
-        if self._last_event is not None:
-            per_frame = (now - self._last_event) / gained
+        # The first frame has no earlier file to time from: time it from its PreFrame event.
+        previous_event = self._last_event
+        if previous_event is None:
+            previous_event = getattr(self, "first_frame_started_at", None)
+        if previous_event is not None:
+            per_frame = (now - previous_event) / gained
             self.last_frame_time = per_frame
         self._last_event = now
         if self.started_at is None:
@@ -193,7 +197,10 @@ current = {"target": None, "frame": None, "started_at": None}
 
 
 def frame_started(target, frame):
-    current.update(target=target, frame=frame, started_at=time.time())
+    now = time.time()
+    current.update(target=target, frame=frame, started_at=now)
+    if getattr(target, "first_frame_started_at", None) is None:
+        target.first_frame_started_at = now
 
 
 def cook_rops(targets, resume_parm=None):

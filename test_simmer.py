@@ -107,6 +107,13 @@ def test_target_progress(tmp):
     assert target.remaining == 0
     assert target.finished_at == 130.0
 
+    # With a PreFrame event, the first frame is timed from the start of its cook.
+    first = FakeTarget([os.path.join(tmp, "g0.bgeo.sc")])
+    first.first_frame_started_at = 100.0
+    open(first.paths[0], "w").close()
+    assert first.poll(145.0) == 1
+    assert first.last_frame_time == 45.0
+
 
 def test_cook_rops_restores_load(tmp):
     # A cache written in this run must load from disk afterwards, or a later
