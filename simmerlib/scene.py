@@ -90,6 +90,17 @@ def warn_if_wrong_houdini(hip):
         print("  WARNING: scene saved by Houdini %s, running %s" % (wanted, running))
 
 
+def apply_variables(assignments):
+    """--env NAME=VALUE: a Houdini variable such as $JOB, set after the scene load replaced it."""
+    for assignment in assignments:
+        name, _, value = assignment.partition("=")
+        if not name or not _:
+            raise SystemExit("--env needs NAME=VALUE, got: %s" % assignment)
+        hou.hscript('setenv %s = "%s"' % (name, value))
+        print("  $%s = %s" % (name, value))
+    hou.hscript("varchange")
+
+
 def apply_overrides(overrides):
     for override in overrides:
         if "=" not in override:

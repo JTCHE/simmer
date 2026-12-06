@@ -31,6 +31,10 @@ class Target(object):
         self.finished_at = None
         self.last_frame_time = -1.0
         self._last_event = None
+        # Measured seconds per frame, and the wait before the first frame of a work item (for the ETA).
+        self.frame_times = {}
+        self.first_wait = None
+        self.first_frame = None
 
     @property
     def directory(self):
@@ -66,6 +70,8 @@ class Target(object):
         if previous_event is not None:
             per_frame = (now - previous_event) / gained
             self.last_frame_time = per_frame
+            for frame in self.new_frames:
+                self.frame_times[frame] = per_frame
         self._last_event = now
         if self.started_at is None:
             self.started_at = now
@@ -177,6 +183,68 @@ def all_work_items(top):
     return items
 
 
+def top_wedge(top):
+    """The --wedge spec of the Wedge TOP upstream of the ROP Fetches in this TOP network, e.g. "/obj/tiles/CONTROLS/tile=4,7,3".
+
+    A Wedge TOP with Export Parm pushes each value onto a parameter while its
+    work item cooks. Generating its work items here lists the values in cook
+    order, whatever the wedge type (range, value list, random).
+    """
+    fetches = [child for child in ordered_top_children(top) if child.type().name() == "ropfetch"]
+    for wedge in upstream_wedges(fetches):
+        for index in range(1, wedge.parm("wedgeattributes").eval() + 1):
+            if not wedge.parm("exportchannel%d" % index).eval():
+                continue
+            channel = wedge.parm("channel%d" % index).eval()
+            parm = hou.parm(channel) if channel.startswith("/") else wedge.parm(channel)
+            if parm is None:
+                continue
+            name = wedge.parm("name%d" % index).eval()
+            wedge.generateStaticWorkItems(True)
+            values = [item.attribValue(name) for item in wedge.getPDGNode().workItems]
+            return "%s=%s" % (parm.path(), ",".join(str(value) for value in values))
+    return None
+
+
+def upstream_wedges(nodes):
+    """Wedge TOPs wired above these nodes, nearest first."""
+    found = []
+    seen = set()
+    pending = list(nodes)
+    while pending:
+        node = pending.pop(0)
+        for parent in node.inputs():
+            if parent is None or parent.path() in seen:
+                continue
+            seen.add(parent.path())
+            if parent.type().name() == "wedge":
+                found.append(parent)
+            pending.append(parent)
+    return found
+
+
+def wedge_targets(nodes, wedge):
+    """One target per node and per value of the --wedge parameter, e.g. "/obj/tiles/CONTROLS/tile=4,6,8".
+
+    Each target reads its file paths with the parameter at its value, and
+    cook_rops sets the value again before it cooks that target.
+    """
+    from simmerlib.scene import coerce, force_set
+    path, _, values = wedge.partition("=")
+    parm = hou.parm(path)
+    if parm is None:
+        raise SystemExit("--wedge parameter not found: %s" % path)
+    targets = []
+    for node in nodes:
+        for value in [coerce(item) for item in values.split(",") if item]:
+            force_set(parm, value)
+            target = Target(node)
+            target.wedge = (parm, value)
+            target.name = "%s %s" % (parm.name(), value)
+            targets.append(target)
+    return targets
+
+
 def resume_point(frames, missing_first):
     """Where a stopped sim restarts: (restart frame or None, first frame to cook).
 
@@ -203,14 +271,26 @@ def frame_started(target, frame):
         target.first_frame_started_at = now
 
 
-def cook_rops(targets, resume_parm=None):
+def cook_rops(targets, resume_parm=None, resume_dop=None):
+    resume = None
+    if resume_dop:
+        from simmerlib.checkpoints import DopResume
+        resume = DopResume(resume_dop)
     for target in targets:
         missing = [f for f, p in zip(target.frames, target.paths)
                    if not os.path.exists(p)]
         if not missing:
             continue
         first = missing[0]
-        if resume_parm:
+        # The wedge value comes first: it can change the checkpoint names.
+        wedge = getattr(target, "wedge", None)
+        if wedge:
+            from simmerlib.scene import force_set
+            force_set(*wedge)
+            print("  %s = %s" % (wedge[0].path(), wedge[1]))
+        if resume is not None:
+            first = resume.prepare(target.frames[0], missing[0])
+        elif resume_parm:
             restart, first = resume_point(target.frames, missing[0])
             parm = hou.parm(resume_parm)
             if parm is None:
@@ -242,3 +322,13 @@ def cook_rops(targets, resume_parm=None):
             load.set(was_loading)
             if tracked:
                 render.removeRenderEventCallback(on_event)
+
+
+def top_parallel(top):
+    """How many work items the TOP network's local scheduler cooks at once (1 for any other scheduler)."""
+    scheduler = top.node(top.parm("topscheduler").eval()) if top.parm("topscheduler") else None
+    if scheduler is None or scheduler.type().name() != "localscheduler":
+        return 1
+    cpus = os.cpu_count() or 1
+    slots = {"0": max(1, cpus // 4), "-1": max(1, cpus - 1), "1": scheduler.parm("maxprocs").eval()}
+    return max(1, int(slots.get(scheduler.parm("maxprocsmenu").evalAsString(), 1)))

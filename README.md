@@ -17,25 +17,51 @@ second.
     TOTAL                    [██████▒░░░░░░░░░░░░░░░░░░░░░]  22.6%  128/566  21m04s  ETA 1h48m [Tue 23:41]  RAM 41/64GB
 ```
 
+## Requirements
+
+- Windows with Houdini installed (`hython` runs simmer; no other dependency).
+- Plain Python 3 only to run the tests or build the `.exe`.
+
+## Install
+
+```bat
+git clone https://github.com/JTCHE/simmer.git
+```
+
 ## Use
 
 ```bat
 simmer.bat --hip scene.hip --top /obj/geo1/cache_all
 simmer.bat --hip scene.hip --rop /obj/geo1/mycache --rop /obj/geo1/other
+simmer.bat --hip scenes_dir --render /stage --exclude /stage/usdrender_final
 ```
+
+Run `python simmer.py` (or `simmer.bat` with no flags) to print the help.
 
 The launcher runs the Houdini that saved the scene (read from
 `_HIP_SAVEVERSION` in the `.hip` by `hip_version.ps1`). A newer Houdini opens an
-older scene without the plug-ins built for it: Houdini 22 cannot load Axiom
-4.0, and the scene fails to load. When that install is missing, it falls back
-to the newest one. A project only keeps a one-line `.bat` of its own:
+older scene without the plug-ins built for it, so the scene can fail to load.
+When that install is missing, it falls back to the newest one. Set `HYTHON` to
+a `hython.exe` path to skip the search (`simmer.exe` only).
+
+A project keeps a one-line `.bat` of its own:
 
 ```bat
 @echo off
-call "C:\Users\john\Desktop\experiments\simmer\simmer.bat" ^
-    --hip "%~dp0..\..\DCCs\Houdini\Main" ^
-    --top /obj/main_char_pyro/cache_all %*
+call "C:\tools\simmer\simmer.bat" --hip "%~dp0houdini" --top /obj/fx/cache_all %*
 ```
+
+### Optional: one portable simmer.exe
+
+`simmer_exe.py` does the launcher's job in one file you can copy to any PC
+with Houdini, without this folder:
+
+```bat
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --name simmer --add-data "simmer.py;." --add-data "simmerlib\*.py;simmerlib" simmer_exe.py
+```
+
+The result is `dist\simmer.exe`; it takes the same flags as `simmer.bat`.
 
 ## Flags
 
@@ -48,10 +74,14 @@ call "C:\Users\john\Desktop\experiments\simmer\simmer.bat" ^
 | `--exclude PATTERN` | Render ROP path not to run (fnmatch), e.g. `/stage/usdrender_final`. Repeatable. |
 | `--keep-version` | Render to the version the scene names; do not pick one from disk. |
 | `--frames START [END]` | Cook this range, or one frame (a hero frame), instead of the range each cache node carries. A hero frame goes into the render version already started. Replaces `f1`/`f2`, expressions included. |
+| `--env NAME=VALUE` | Set a Houdini variable after the scene loads, e.g. `JOB=D:/projects/shot`. A `.hip` keeps the `$JOB` of the PC that saved it. Repeatable. |
 | `--set PARM=VALUE` | Write a parameter before cooking, e.g. `--set "/obj/geo1/cache/version=8"`. Repeatable. Replaces an expression when it finds one, and says so. Quote it: `cmd` splits an unquoted argument at the `=`. |
 | `--step N` | Every Nth frame of the range (sets `f3`). A render only fills the frames that are missing, so `--step 2` then `--step 1` renders the odd frames, then only the even ones. |
 | `--interleave N` | Render N frames of each render ROP in turn, so all layers grow together (`1` = one frame of each). Default `0`: each ROP end to end. Each turn starts husk again and loads the scene: measured on a 6-layer Karma XPU shot, 23 s per layer frame interleaved against 12 s in one husk process. Use it for a run you comp while it renders, not under a deadline. |
 | `--resume-parm PARM` | Sim restart frame parameter, e.g. `/obj/sim/solver/resume_frame`. On a resume of a `--rop` cache, simmer sets it to the last complete file on disk and cooks from the frame after it (the last file may be cut off by the stop, so it is cooked again). 0 when the cache starts from scratch. The scene must restart the sim from that cached frame. |
+| `--resume-dop DOPNET` | DOP network that writes checkpoints. On a resume, the sim loads the newest checkpoint before the first missing frame, so new frames continue the exact state on disk (no pop). |
+| `--wedge PARM=V1,V2` | Cook every `--rop` once per value of `PARM`, one board row each, in one Houdini session. A row whose files are all on disk is skipped. |
+| `--follow COMMAND` | Command to run beside the cook at low priority (e.g. a live playblast). Stopped when the cook ends. |
 | `--dry-run` | Print the resolved targets and what is already on disk. Cook nothing. |
 | `--allow-existing` | Cook even when a target already has files on disk. Without it simmer refuses (exit 2), so a finished cache is never replaced by accident. Needed to resume a run. |
 | `--log PATH` | File that gets everything Houdini and the renderer print. Its last lines show under the board. Default: `simmer.log` in the temp folder. |
@@ -83,19 +113,29 @@ it was, with the result and the log path.
 
 Each frame that lands adds one line to the log, such as
 `09:12:41  Main_Water  frame 1004  2m29s`: which frame, and how long it took.
+Each run starts with one line per target that says what it skips and what is
+left, such as `17:31:05  render  start  18 of 25 on disk, skipped; to do 7: 1011-1023 by 2`.
+A render's first frame is timed from when husk got the job, so it ends in
+`(with scene init)`. The USD Render ROP's own `render frame 1011 (1 of 7)` lines
+only mean queued (all at once, to one husk): they stay in the file, hidden under the board.
 
 ## Files
 
 | File | What it holds |
 | --- | --- |
 | `simmer.bat` | Launcher: picks the Houdini that saved the scene, runs `simmer.py`. |
-| `simmer.py` | Flags and the run order. |
+| `hip_version.ps1` | Reads the Houdini version that saved a `.hip`, for the launcher. |
+| `simmer_exe.py` | Same launcher as one Python file, the source of `simmer.exe`. |
+| `simmer.py` | The run order. |
+| `simmerlib/cli.py` | Flags and help. |
 | `simmerlib/caches.py` | File Cache SOP targets, TOP and ROP cooks. |
+| `simmerlib/checkpoints.py` | Restart a DOP sim from its checkpoint files. |
 | `simmerlib/renders.py` | USD Render ROP targets, version picking, frames to render. |
 | `simmerlib/scene.py` | Which `.hip` to load, its Houdini version, `--set` and `--frames`. |
 | `simmerlib/display.py` | The board and the full-screen view. |
+| `simmerlib/eta.py` | Time left per target from measured frame times. |
 | `simmerlib/system.py` | Console modes, sleep, crash dialogs, RAM, VRAM. |
-| `test_simmer.py` | Self-check without Houdini: `python test_simmer.py`. |
+| `tests/test_simmer.py` | Self-check without Houdini: `python tests/test_simmer.py`. |
 
 ## How progress is measured
 

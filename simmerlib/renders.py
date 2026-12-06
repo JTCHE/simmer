@@ -77,6 +77,9 @@ def product_names(rop, frame):
 class RenderTarget(Target):
     """One USD Render ROP, and the main product file it writes per frame."""
 
+    # All frames go to one husk at once: PreFrame events fire together, before the scene loads.
+    queues_all_frames = True
+
     def __init__(self, node):
         self.node = node
         self.name = node.name()
@@ -101,6 +104,10 @@ class RenderTarget(Target):
         self.finished_at = None
         self.last_frame_time = -1.0
         self._last_event = None
+        # Measured seconds per frame, and the wait before the first frame of a work item (for the ETA).
+        self.frame_times = {}
+        self.first_wait = None
+        self.first_frame = None
 
     def exists(self, path):
         # An empty file is a frame that husk opened and never wrote.

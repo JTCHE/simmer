@@ -16,7 +16,6 @@ Usage:
     hython simmer.py --hip scenes_dir --render /stage --exclude /stage/usdrender_final
 """
 
-import argparse
 import os
 import subprocess
 import sys
@@ -24,92 +23,26 @@ import tempfile
 import threading
 import time
 
-import hou
+from simmerlib.cli import parse_args
 
-from simmerlib.caches import Target, cook_rops, cook_top, resolve_nodes
-from simmerlib.display import Board, Screen, fmt_duration, watch
+if __name__ == "__main__" and len(sys.argv) < 2:
+    parse_args(["--help"])
+try:
+    import hou
+except ImportError:
+    sys.exit("simmer runs under hython: use simmer.bat, simmer.exe or 'hython simmer.py'.")
+
+from simmerlib.caches import Target, cook_rops, cook_top, resolve_nodes, top_parallel, top_wedge, wedge_targets
+from simmerlib.display import Board, Screen, fmt_duration, run_line, watch
 from simmerlib.renders import (RenderTarget, choose_version, cook_renders, is_render_rop,
                                resolve_renders, retarget_version)
-from simmerlib.scene import (apply_frame_range, apply_overrides, force_set, newest_hip,
+from simmerlib.scene import (apply_frame_range, apply_overrides, apply_variables, force_set, newest_hip,
                             save_override_copy, warn_if_wrong_houdini)
 from simmerlib.system import (enable_vt_mode, houdini_gui_running, keep_awake,
                              suppress_crash_dialogs)
 
 
 EXIT_INTERRUPTED = 130
-
-
-def parse_args(argv):
-    parser = argparse.ArgumentParser(
-        prog="simmer",
-        description="Cook Houdini caches with a live progress board.")
-    parser.add_argument("--hip", required=True,
-                        help="Scene file to load. A directory means the newest "
-                             ".hip in it, so a project .bat does not need "
-                             "editing on every version bump.")
-    parser.add_argument("--top", default=None,
-                        help="TOP network to cook, e.g. /obj/geo1/cache_all")
-    parser.add_argument("--rop", action="append", default=[], metavar="PATH",
-                        help="File Cache SOP to cook. Repeatable.")
-    parser.add_argument("--render", action="append", default=[], metavar="PATH",
-                        help="USD Render ROP, or a network (e.g. /stage) whose "
-                             "render ROPs all run. Bypassed ROPs are skipped. "
-                             "Repeatable. The output version is picked from "
-                             "disk: the last render is finished if incomplete, "
-                             "else a new version folder is made.")
-    parser.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
-                        help="Render ROP path (fnmatch pattern) not to run, "
-                             "e.g. /stage/usdrender_final. Repeatable.")
-    parser.add_argument("--keep-version", action="store_true",
-                        help="Render to the version the scene names, without "
-                             "picking one from disk.")
-    parser.add_argument("--set", action="append", default=[], metavar="PARM=VALUE",
-                        help="Set a parameter before cooking, e.g. "
-                             "/obj/geo1/cache/version=8. Repeatable.")
-    parser.add_argument("--frames", nargs="+", type=int, default=None,
-                        metavar="FRAME",
-                        help="Cook START END instead of the range each cache "
-                             "node carries, or one frame (e.g. a hero frame). "
-                             "Overwrites f1/f2 on every target, expressions "
-                             "included.")
-    parser.add_argument("--step", type=int, default=None, metavar="N",
-                        help="Every Nth frame of the range (sets f3). Run with "
-                             "--step 2 for a full pass on every 2nd frame, then "
-                             "--step 1: a render only fills the frames missing.")
-    parser.add_argument("--log", default=None, metavar="PATH",
-                        help="File that gets everything Houdini and the renderer "
-                             "print. Default: simmer.log in the temp folder.")
-    parser.add_argument("--no-tui", action="store_true",
-                        help="No full-screen view: redraw the board in place, "
-                             "with the Houdini output mixed in.")
-    parser.add_argument("--interleave", type=int, default=0, metavar="N",
-                        help="Render N frames of each render ROP in turn, so all "
-                             "layers grow together (1 = one frame of each). "
-                             "Default 0: each ROP end to end, one after the other.")
-    parser.add_argument("--resume-parm", default=None, metavar="PARM",
-                        help="Sim restart frame parameter, e.g. a solver's "
-                             "resume_frame. On a resume of a --rop cache, "
-                             "simmer sets it to the last complete file on disk "
-                             "(the last one may be cut off) and cooks from the "
-                             "frame after it. 0 when it starts from scratch.")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Resolve and print the targets, cook nothing.")
-    parser.add_argument("--allow-existing", action="store_true",
-                        help="Cook even when a target already has files on disk. "
-                             "Without it, simmer refuses, so a finished cache is "
-                             "never replaced by accident.")
-    parser.add_argument("--follow", default=None, metavar="COMMAND",
-                        help="Command to run beside the cook at low priority, "
-                             "e.g. a live playblast that reads finished frames. "
-                             "Stopped when the cook ends.")
-    args = parser.parse_args(argv)
-    if args.frames is not None:
-        if len(args.frames) > 2:
-            parser.error("--frames takes one frame or START END")
-        args.frames = [args.frames[0], args.frames[-1]]
-    if not args.top and not args.rop and not args.render:
-        parser.error("give --top, --rop or --render")
-    return args
 
 
 def start_follower(command):
@@ -136,6 +69,8 @@ def main(argv):
 
     print("\nLoading %s" % args.hip)
     hou.hipFile.load(args.hip, suppress_save_prompt=True, ignore_load_warnings=True)
+    if args.env:
+        apply_variables(args.env)
     if args.set:
         apply_overrides(args.set)
 
@@ -151,8 +86,10 @@ def main(argv):
             force_set(node.parm("f3"), max(1, args.step))
             print("  step %s = %d" % (node.path(), max(1, args.step)))
 
-    top_targets = [Target(n) for n in top_nodes]
-    rop_targets = [Target(n) for n in rop_nodes]
+    # A Wedge TOP that pushes a parameter cooks each node once per value: one board row per value.
+    top_wedge_spec = top_wedge(hou.node(args.top)) if args.top else None
+    top_targets = wedge_targets(top_nodes, top_wedge_spec) if top_wedge_spec else [Target(n) for n in top_nodes]
+    rop_targets = wedge_targets(rop_nodes, args.wedge) if args.wedge else [Target(n) for n in rop_nodes]
     render_targets = [RenderTarget(n) for n in render_nodes]
     if render_targets and not args.keep_version:
         picked = choose_version(render_targets)
@@ -213,7 +150,11 @@ def main(argv):
         screen = Screen(args.log or os.path.join(tempfile.gettempdir(), "simmer.log"))
     header = "%s  %d targets" % (os.path.basename(args.hip), len(targets))
     state_path = (screen.log_path + ".state.json") if screen is not None else None
-    board = Board(targets, header, screen, state_path)
+    parallel = top_parallel(hou.node(args.top)) if args.top else 1
+    board = Board(targets, header, screen, state_path, parallel)
+    if screen is not None:
+        for target in targets:
+            print(run_line(target))
     stop = threading.Event()
     watcher = threading.Thread(target=watch, args=(board, stop), daemon=True)
     watcher.start()
@@ -225,7 +166,7 @@ def main(argv):
         if args.top:
             cook_top(args.top)
         if rop_targets:
-            cook_rops(rop_targets, args.resume_parm)
+            cook_rops(rop_targets, args.resume_parm, args.resume_dop)
         if render_targets:
             cook_renders(render_targets, args.interleave)
     except KeyboardInterrupt:
