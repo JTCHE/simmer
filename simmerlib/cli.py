@@ -50,7 +50,8 @@ def parse_args(argv):
                              "print. Default: simmer.log in the temp folder.")
     parser.add_argument("--no-tui", action="store_true",
                         help="No full-screen view: one plain status line per change "
-                             "of progress, with the Houdini and husk output mixed in.")
+                             "of progress (frame, percent, elapsed, ETA). husk's own "
+                             "lines stay in its Output Log.")
     parser.add_argument("--interleave", type=int, default=0, metavar="N",
                         help="Render N frames of each render ROP in turn, so all "
                              "layers grow together (1 = one frame of each). "

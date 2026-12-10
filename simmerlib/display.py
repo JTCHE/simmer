@@ -35,6 +35,21 @@ def visible_len(text):
     return len(ESCAPE.sub("", text))
 
 
+def clip(text, width):
+    """`text` cut to `width` visible cells, its colour codes kept: a line never wraps, so the screen never scrolls."""
+    pieces = []
+    shown = 0
+    position = 0
+    for match in ESCAPE.finditer(text):
+        plain = text[position:match.start()]
+        pieces.append(plain[:max(0, width - shown)])
+        shown += len(plain)
+        pieces.append(match.group())
+        position = match.end()
+    pieces.append(text[position:][:max(0, width - shown)])
+    return "".join(pieces)
+
+
 def fmt_duration(seconds):
     if seconds is None or seconds < 0:
         return "--"
@@ -72,7 +87,8 @@ def frame_line(target, frame, first_of_run=False):
     scene load: it says so (and the note keeps that time out of the logged frame times)."""
     line = "%s  %s  frame %s  %s" % (time.strftime("%H:%M:%S"), target.name, frame_label(frame),
                                      fmt_duration(target.last_frame_time))
-    if first_of_run and getattr(target, "queues_all_frames", False):
+    # A frame timed from husk's own frame start holds no scene load.
+    if first_of_run and getattr(target, "queues_all_frames", False) and frame not in getattr(target, "started_frames", {}):
         line += "  (with scene init)"
     return line
 
@@ -115,11 +131,48 @@ def frames_done(target):
     return target.done + getattr(target, "frame_percent", 0.0) / 100.0
 
 
+def current_frame(target):
+    """The frame a target cooks or renders now, or None when that is not known."""
+    if not target.remaining:
+        return None
+    frame = getattr(target, "rendering_frame", None)
+    if frame is not None:
+        return frame
+    try:
+        from . import caches
+    except ImportError:
+        return None
+    return caches.current["frame"] if caches.current["target"] is target else None
+
+
 def frame_range(target):
-    """First and last frame of a target, e.g. "981-1028"."""
+    """'1007' for one frame, '981-1028', or '1003 (1003-1005)' with the frame cooking now first."""
     if not target.frames:
         return "%d/%d" % (target.done, target.total)
-    return "%g-%g" % (target.frames[0], target.frames[-1])
+    first = frame_label(target.frames[0])
+    last = frame_label(target.frames[-1])
+    if first == last:
+        return first
+    span = "%s-%s" % (first, last)
+    current = current_frame(target)
+    if current is None:
+        return span
+    return "%s (%s)" % (frame_label(current), span)
+
+
+def status_part(target):
+    """'render 1007 12.5%', 'render 1003 (1003-1005) 12.5% 1/3 done': the frame, husk's percent of it, the frames done."""
+    rendering = current_frame(target) is not None and hasattr(target, "frame_percent")
+    if rendering and target.loading:
+        progress = "loading scene"
+    elif rendering:
+        progress = "%.1f%%" % target.frame_percent
+    else:
+        progress = "%.1f%%" % (100.0 * frames_done(target) / max(1, target.total))
+    text = "%s %s %s" % (target.name, frame_range(target), progress)
+    if target.total > 1:
+        text += " %d/%d done" % (target.done, target.total)
+    return text
 
 
 class Board(object):
@@ -219,10 +272,13 @@ class Board(object):
         eta = remaining * time_spent / frames_timed if frames_timed else -1.0
         # Per target, from each target's own frame-time trend; the total is when the last one ends.
         finishes = finish_times(self.targets, now, self.last_progress_at, self.parallel)
-        # No frame landed yet: husk's rate through the frame rendering now.
+        # A render with husk's rate through the frame rendering now: the rest of that frame at that
+        # rate, then each frame left at the median measured frame time (that rate before any landed).
         for target in self.targets:
-            if finishes.get(target) is None and getattr(target, "frame_seconds_left", None) is not None:
-                finishes[target] = target.frame_seconds_left + (target.remaining - 1) * target.frame_seconds
+            if getattr(target, "frame_seconds_left", None) is not None and target.remaining:
+                landed = sorted(target.frame_times.values())
+                per_frame = landed[len(landed) // 2] if landed else target.frame_seconds
+                finishes[target] = target.frame_seconds_left + (target.remaining - 1) * per_frame
         if remaining and all(seconds is not None for seconds in finishes.values()):
             eta = max(finishes.values())
         self.eta = eta
@@ -254,6 +310,9 @@ class Board(object):
                 mark, colour = " ", CYAN
             rows.append(self._row(mark, target.name, frames_done(target), target.total, counts.pop(0), extra,
                                   bar_width, colour))
+            if hasattr(target, "rendering_frame"):
+                from .frame_rows import frame_rows
+                rows.extend(frame_rows(target, now, spinner, indent=4))
 
         rows.append("  " + DIM + "─" * (self.name_width + bar_width + 20) + RESET)
         # The total row always spins: the sign that simmer is alive even while
@@ -286,6 +345,12 @@ class Board(object):
         except ImportError:
             return None
         now = time.time()
+        for target in self.targets:
+            if getattr(target, "rendering_frame", None) is not None and target.remaining and target.frame_started_at:
+                doing = "loading scene" if target.loading else "%.1f%%" % target.frame_percent
+                return "%s  %s  frame %s  %s  %s ..." % (time.strftime("%H:%M:%S"), target.name,
+                                                       frame_label(target.rendering_frame), doing,
+                                                       fmt_duration(now - target.frame_started_at))
         current = caches.current
         if current["started_at"] is None:
             # TOP work items cook out of process: the frame in progress is the next one of the
@@ -310,13 +375,14 @@ class Board(object):
             status = self.status_line()
             if status != self.last_status:
                 self.last_status = status
-                print("%s  %s  %s" % (time.strftime("%H:%M:%S"), status, fmt_eta(self.eta)))
+                elapsed = self.previous_elapsed + time.time() - self.started_at
+                print("%s  %s  elapsed %s  %s" % (time.strftime("%H:%M:%S"), status, fmt_duration(elapsed),
+                                                  fmt_eta(self.eta)))
         self.tick += 1
 
     def status_line(self):
-        """'render 12.5% 1007-1007': each target's progress, without the clock, so it changes only with the work."""
-        return "   ".join("%s %.1f%% %s" % (target.name, 100.0 * frames_done(target) / max(1, target.total),
-                                           frame_range(target)) for target in self.targets)
+        """'render 1007 12.5%': each target's frame and progress, without the clock, so it changes only with the work."""
+        return "   ".join(status_part(target) for target in self.targets)
 
 
 class Screen(object):
@@ -425,7 +491,8 @@ class Screen(object):
             # The cooking frame on top, above the frames already written.
             tail.insert(0, "   " + live_line[:width - 3])
         lines = (top + board_lines + log_head + tail)[:size.lines - 1]
-        self.console.write("\033[H" + "".join(line + "\033[K\n" for line in lines) + "\033[J")
+        # Every line cut to the width: a wrapped line pushes the rest down, and a full last line scrolls the screen.
+        self.console.write("\033[H" + "".join(clip(line, width) + RESET + "\033[K\n" for line in lines) + "\033[J")
         self.console.flush()
 
     def close(self):

@@ -85,7 +85,7 @@ The result is `dist\simmer.exe`; it takes the same flags as `simmer.bat`.
 | `--dry-run` | Print the resolved targets and what is already on disk. Cook nothing. |
 | `--allow-existing` | Cook even when a target already has files on disk. Without it simmer refuses (exit 2), so a finished cache is never replaced by accident. Needed to resume a run. |
 | `--log PATH` | File that gets everything Houdini and the renderer print. Its last lines show under the board. Default: `simmer.log` in the temp folder. |
-| `--no-tui` | No full-screen view: one plain status line each time the progress changes (`19:42:10  render 12.5% 1007-1007  ETA 8m11s (Thu 19:53)`), mixed with the Houdini and husk output. Used on its own when the output is not a console. |
+| `--no-tui` | No full-screen view: one plain status line each time the progress changes (`19:42:10  render 1005 (1003-1007) 12.5% 1/3 done  elapsed 14m02s  ETA 21m56s (Thu 20:04)`). husk's own lines stay in its Output Log (its path is printed once). Used on its own when the output is not a console. |
 | `-y` / `--yes` | Launcher only: no pause at the end, so scripts can chain. |
 
 ## Render versions
@@ -120,8 +120,15 @@ A render's first frame is timed from when husk got the job, so it ends in
 only mean queued (all at once, to one husk): they stay in the file, hidden under the board.
 
 A render's bar moves inside a frame too: simmer turns on the ROP's husk Output Log
-(or reads the one already set), prints its lines, and reads husk's `12.5% Lap= ...`
-progress lines (`-V 3a` or higher) for the percent and an ETA from their rate.
+(or reads the one already set) and follows it. husk's `>>> Render ... frame: 1005`
+line says which frame it starts, and its `12.5% Lap= ...` progress lines (`-V 3a`
+or higher) give the percent of that frame. Under the ROP's row, one row per frame:
+done frames with their time (from husk's frame start to the file), the frame
+rendering now with its percent, running time and time left at its measured rate,
+and the frames to do. The ETA is the rest of the current frame at that rate, plus
+each frame left at the median measured frame time. simmer runs husk with
+`PYTHONUNBUFFERED=1`: Karma's progress lines come from Python, which holds a whole
+frame of them in its buffer when they go to a file.
 
 ## Files
 

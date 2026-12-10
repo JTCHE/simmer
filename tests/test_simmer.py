@@ -263,6 +263,10 @@ def render_target(tmp, frames):
     FakeTarget.__init__(target, [os.path.join(tmp, "render.%d.exr" % frame) for frame in frames])
     target.name = "render"
     target.frames = list(frames)
+    target.rendering_frame = None
+    target.frame_started_at = None
+    target.loading = False
+    target.started_frames = {}
     target.reset_frame_progress()
     return target
 
@@ -307,7 +311,8 @@ def test_husk_progress_reaches_the_target(tmp):
     own_log = os.path.join(tmp, "own_husk.log")
     with open(own_log, "wb") as handle:
         handle.write(b"[09:00:00]  99.0% Lap= 0:30:00.00 Left= 0:00:10  (an earlier run)\n")
-    husk_output = [b"[12:51:58]   0.0% Lap= 0:00:32.43 Left= 900:53:59 Mem= 12.30 GiB\n",
+    husk_output = [b"[03:57:05] >>> Render C:/out/render.1007.exr - 1920x1080 C:/scene.usdc frame: 1007\n",
+                   b"[12:51:58]   0.0% Lap= 0:00:32.43 Left= 900:53:59 Mem= 12.30 GiB\n",
                    b"[12:52:23]   3.1% Lap= 0:00:57.58 Left= 0:29:45\r",
                    b"[12:52:31]  12.5% Lap= 0:01:05.50 Left= 0:16:22\r\n",
                    b"ALF_PROGRESS 80%\n",
@@ -329,8 +334,13 @@ def test_husk_progress_reaches_the_target(tmp):
         renders.render_frames(target, [1007])
     finally:
         sys.stdout = saved
-    assert "12.5% Lap=" in printed.getvalue() and "ALF_PROGRESS 80%" in printed.getvalue(), printed.getvalue()
+    # Printed to a log (not a console): husk's lines, without the progress lines the board already shows.
+    assert ">>> Render C:/out/render.1007.exr" in printed.getvalue(), printed.getvalue()
+    assert "Lap=" not in printed.getvalue() and "ALF_PROGRESS" not in printed.getvalue(), printed.getvalue()
     assert "earlier run" not in printed.getvalue(), printed.getvalue()
+    # husk read the Karma stats callback unbuffered, or its lines reach the log a whole frame late.
+    assert os.environ.get("PYTHONUNBUFFERED") == "1"
+    assert target.rendering_frame == 1007 and not target.loading and 1007 in target.started_frames
     # ALF_PROGRESS is also the ROP's tag for the frames of a range: not read as husk's progress.
     assert sorted(set(percents)) == [0.0, 3.1, 12.5, 25.0], percents
     assert target.frame_percent == 25.0
@@ -374,7 +384,68 @@ def test_no_tui_board_prints_one_line_per_change(tmp):
     lines = output.getvalue().splitlines()
     assert "\033" not in output.getvalue(), repr(output.getvalue())
     assert len(lines) == 2, lines
-    assert "render 0.0% 1007-1007" in lines[0] and "render 12.5% 1007-1007" in lines[1], lines
+    assert "  render 1007 0.0%  elapsed " in lines[0] and "  render 1007 12.5%  elapsed " in lines[1], lines
+
+    # Several frames: the frame husk renders now, the range, husk's percent of that frame and the frames done.
+    target = render_target(tmp, [1003, 1005, 1007])
+    target.start_frame(1003, 100.0, loading=True)
+    assert display.status_part(target) == "render 1003 (1003-1007) loading scene 0/3 done"
+    target.note_output("[03:57:05] >>> Render C:/out/render.1005.exr (2 of 3) - 64x64 C:/s.usd frame: 1005", now=150.0)
+    target.note_output("[03:58:05]  40.0% (2/3, 46.7%) Lap= 0:01:00.00 Left= 0:01:30", now=160.0)
+    target.done = 1
+    assert display.status_part(target) == "render 1005 (1003-1007) 40.0% 1/3 done", display.status_part(target)
+
+
+def test_frame_label_one_number_for_one_frame(tmp):
+    """'1007' for a single frame, never '1007-1007'; a range shows the frame working now first, in renders and caches."""
+    single = render_target(tmp, [1007])
+    assert display.frame_range(single) == "1007"
+    single.start_frame(1007, 0.0, loading=False)
+    assert display.frame_range(single) == "1007"
+    several = render_target(tmp, [1003, 1004, 1005])
+    assert display.frame_range(several) == "1003-1005"
+    several.start_frame(1004, 0.0, loading=False)
+    assert display.frame_range(several) == "1004 (1003-1005)"
+    cache = FakeTarget([os.path.join(tmp, "c%d.bgeo.sc" % i) for i in range(4)])
+    assert display.frame_range(cache) == "0-3"
+    caches.current.update(target=cache, frame=2, started_at=0.0)
+    try:
+        assert display.frame_range(cache) == "2 (0-3)"
+    finally:
+        caches.current.update(target=None, frame=None, started_at=None)
+
+
+def test_render_board_one_row_per_rop_and_one_per_frame(tmp):
+    """The full screen board: one row for the ROP, then a row per frame: done with its time, the one husk renders
+    with its percent and running time, the ones to do. The ETA comes from husk's measured rate."""
+    target = render_target(tmp, [1003, 1005, 1007])
+    board = display.Board([target], "header")
+    open(target.paths[0], "wb").write(b"exr")
+    target.note_output("[03:57:05] >>> Render a (1 of 3) - 64x64 s.usd frame: 1003", now=time.time() - 600)
+    board.lines(150)
+    assert target.frame_times[1003] > 590 and target.rendering_frame is None
+    # Timed from husk's frame start: no scene load in that time, so no "(with scene init)".
+    assert not display.frame_line(target, 1003, first_of_run=True).endswith(")")
+    now = time.time()
+    target.note_output("[03:57:05] >>> Render a (2 of 3) - 64x64 s.usd frame: 1005", now=now - 120)
+    target.note_output("[03:57:06]   0.0% (2/3, 33.3%) Lap= 0:10:00.00 Left= 0:20:00", now=now - 100)
+    target.note_output("[03:57:07]  25.0% (2/3, 41.7%) Lap= 0:10:50.00 Left= 0:15:00", now=now)
+    assert target.frame_percent == 25.0 and target.frame_seconds_left == 300.0
+    rows = [display.ESCAPE.sub("", row) for row in board.lines(150)]
+    # Exactly one row names the ROP; the frame rows under it hold frame numbers only.
+    assert sum("render" in row for row in rows) == 1, rows
+    assert "1005 (1003-1007)" in rows[0], rows[0]
+    assert rows[1].strip().startswith("✓ 1003") and "10m" in rows[1], rows
+    assert rows[2].strip()[2:].startswith("1005") and "25.0%" in rows[2] and "2m00s" in rows[2] and "left 5m00s" in rows[2], rows
+    assert rows[3].strip() == "1007  to do", rows
+    # Measured, not guessed: 300 s left of this frame, then the 1003 frame time for 1007.
+    assert 900 <= board.eta <= 910, board.eta
+
+
+def test_clip_keeps_colour_codes():
+    line = display.CYAN + "abcdef" + display.RESET + "ghij"
+    assert display.clip(line, 4) == display.CYAN + "abcd" + display.RESET
+    assert display.visible_len(display.clip(line, 8)) == 8
 
 
 def main():
@@ -404,6 +475,9 @@ def main():
     test_rop_queue_lines_hidden_frame_lines_kept()
     test_husk_progress_reaches_the_target(tmp)
     test_no_tui_board_prints_one_line_per_change(tmp)
+    test_frame_label_one_number_for_one_frame(tmp)
+    test_render_board_one_row_per_rop_and_one_per_frame(tmp)
+    test_clip_keeps_colour_codes()
     print("all checks passed")
 
 

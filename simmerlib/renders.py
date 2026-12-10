@@ -4,6 +4,7 @@ import fnmatch
 import glob
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -20,9 +21,13 @@ VERSION_TOKEN = r"(?<![A-Za-z0-9])%s(?![0-9])"
 VERSION_DIR = re.compile(r"^v(\d+)$")
 
 
-# husk -V 3a, a few times per frame: "[12:52:47]  12.5% Lap= 0:01:21.80 Left= 0:09:32 Mem= ...".
+# husk's Karma stats callback (karma_stats.py), a few times per frame: "[12:52:47]  12.5% Lap= 0:01:21.80 Left= ...",
+# and with several frames in one husk "[12:52:47]  12.5% (2/3, 37.5%) Lap= ...": the first percent is the frame's.
 # Not its ALF_PROGRESS lines: the ROP prints the same tag for the frames of the range.
-HUSK_PROGRESS = re.compile(r"(\d+(?:\.\d+)?)%\s+Lap=")
+HUSK_PROGRESS = re.compile(r"(\d+(?:\.\d+)?)%(?:\s+\([^)]*\))?\s+Lap=")
+
+# The same callback at the start of each frame: "[03:57:05] >>> Render <image> (1 of 3) - 1920x1080 <usd> frame: 1012".
+HUSK_FRAME_START = re.compile(r">>> Render .*\bframe:\s*(-?\d+(?:\.\d+)?)\s*$")
 
 
 def is_render_rop(node):
@@ -116,6 +121,20 @@ class RenderTarget(Target):
         self.frame_times = {}
         self.first_wait = None
         self.first_frame = None
+        # The frame husk renders now, when it started, and whether husk is still loading the scene.
+        self.rendering_frame = None
+        self.frame_started_at = None
+        self.loading = False
+        self.started_frames = {}
+        self.reset_frame_progress()
+
+    def start_frame(self, frame, now, loading):
+        """husk starts `frame` (loading: the scene loads first, no frame heading yet)."""
+        self.rendering_frame = frame
+        self.frame_started_at = now
+        self.loading = loading
+        if not loading:
+            self.started_frames[frame] = now
         self.reset_frame_progress()
 
     def reset_frame_progress(self):
@@ -126,11 +145,16 @@ class RenderTarget(Target):
         self.frame_seconds_left = None
 
     def note_output(self, line, now=None):
-        """Read husk's progress through the current frame from one line of its output."""
+        """Read the frame husk starts, and its progress through that frame, from one line of its output."""
+        now = time.time() if now is None else now
+        heading = HUSK_FRAME_START.search(line)
+        if heading is not None:
+            frame = float(heading.group(1))
+            self.start_frame(int(frame) if frame.is_integer() else frame, now, loading=False)
+            return
         match = HUSK_PROGRESS.search(line)
         if match is None:
             return
-        now = time.time() if now is None else now
         percent = float(match.group(1))
         # A lower percent is the next frame.
         if self.progress_start is None or percent < self.frame_percent:
@@ -144,7 +168,13 @@ class RenderTarget(Target):
 
     def poll(self, now):
         gained = Target.poll(self, now)
-        if gained:
+        # A frame husk announced is timed from its heading to its file, without the scene load.
+        for frame in getattr(self, "new_frames", []) if gained else []:
+            if frame in self.started_frames:
+                self.frame_times[frame] = now - self.started_frames[frame]
+                self.last_frame_time = self.frame_times[frame]
+        if gained and self.rendering_frame in self.seen:
+            self.rendering_frame = None
             self.reset_frame_progress()
         return gained
 
@@ -317,13 +347,25 @@ def follow_lines(path, on_line, stop_event, interval=0.5):
         on_line(pending)
 
 
+def is_progress_line(line):
+    return HUSK_PROGRESS.search(line) is not None or "ALF_PROGRESS" in line
+
+
 def render_frames(target, frames):
+    # husk's progress lines come from Python (karma_stats.py): to a file they are held in an
+    # 8 KB buffer, a whole frame of them, unless Python writes each line at once.
+    os.environ["PYTHONUNBUFFERED"] = "1"
     log_path = husk_log_path(target.node)
     stop_event = threading.Event()
+    # A console (--no-tui) gets only simmer's status lines: husk's stay in its own log.
+    # The full screen view's log (or a file) gets them, without the progress lines the board shows.
+    echo = not sys.stdout.isatty()
+    if log_path and not echo:
+        print("  husk log: %s" % log_path)
 
     def show(line):
-        # husk's lines go where simmer prints (the console, or the log of the full screen view).
-        print(line)
+        if echo and not is_progress_line(line):
+            print(line)
         target.note_output(line)
 
     follower = None
@@ -332,6 +374,7 @@ def render_frames(target, frames):
         follower.start()
     try:
         for start, end, step in frame_runs(frames):
+            target.start_frame(start, time.time(), loading=True)
             target.node.render(frame_range=(start, end, step),
                                verbose=True, output_progress=True)
     finally:
