@@ -257,6 +257,126 @@ def test_launcher_streams_child_output(tmp):
         child.wait(timeout=30)
 
 
+def render_target(tmp, frames):
+    """A RenderTarget built from frames and a temp folder instead of from a Houdini node."""
+    target = renders.RenderTarget.__new__(renders.RenderTarget)
+    FakeTarget.__init__(target, [os.path.join(tmp, "render.%d.exr" % frame) for frame in frames])
+    target.name = "render"
+    target.frames = list(frames)
+    target.reset_frame_progress()
+    return target
+
+
+class FakeParm(object):
+    def __init__(self, value):
+        self.value = value
+
+    def eval(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class FakeRenderRop(object):
+    """A USD Render ROP whose render() starts a child that writes husk-style output to the ROP's Output Log."""
+
+    def __init__(self, parms, husk_output):
+        self.parms = dict((name, FakeParm(value)) for name, value in parms.items())
+        self.husk_output = husk_output
+
+    def name(self):
+        return "render"
+
+    def parm(self, name):
+        return self.parms.get(name)
+
+    def render(self, frame_range, **kwargs):
+        import subprocess
+        # Pieces with pauses, so the follower reads the log while the child still writes it.
+        child_code = ("import sys, time\nwith open(sys.argv[1], 'ab') as log:\n"
+                      "    for piece in %r:\n        log.write(piece)\n        log.flush()\n"
+                      "        time.sleep(0.3)\n" % (self.husk_output,))
+        subprocess.check_call([sys.executable, "-c", child_code, self.parms["husk_stdout"].eval()])
+
+
+def test_husk_progress_reaches_the_target(tmp):
+    """husk writes to its Output Log, set on the ROP. Its progress lines, ended by CR or by LF,
+    must reach the target while it renders, and be printed where simmer prints."""
+    import io
+    own_log = os.path.join(tmp, "own_husk.log")
+    with open(own_log, "wb") as handle:
+        handle.write(b"[09:00:00]  99.0% Lap= 0:30:00.00 Left= 0:00:10  (an earlier run)\n")
+    husk_output = [b"[12:51:58]   0.0% Lap= 0:00:32.43 Left= 900:53:59 Mem= 12.30 GiB\n",
+                   b"[12:52:23]   3.1% Lap= 0:00:57.58 Left= 0:29:45\r",
+                   b"[12:52:31]  12.5% Lap= 0:01:05.50 Left= 0:16:22\r\n",
+                   b"ALF_PROGRESS 80%\n",
+                   b"[12:52:39]  25.0% Lap= 0:01:13.67 Left= 0:11:52\r"]
+    target = render_target(tmp, [1007])
+    target.node = FakeRenderRop({"husk_log": 1, "husk_stdout": own_log, "husk_logappend": 0}, husk_output)
+    percents = []
+    note_output = target.note_output
+
+    def recording(line):
+        note_output(line)
+        percents.append(target.frame_percent)
+
+    target.note_output = recording
+    printed = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = printed
+    try:
+        renders.render_frames(target, [1007])
+    finally:
+        sys.stdout = saved
+    assert "12.5% Lap=" in printed.getvalue() and "ALF_PROGRESS 80%" in printed.getvalue(), printed.getvalue()
+    assert "earlier run" not in printed.getvalue(), printed.getvalue()
+    # ALF_PROGRESS is also the ROP's tag for the frames of a range: not read as husk's progress.
+    assert sorted(set(percents)) == [0.0, 3.1, 12.5, 25.0], percents
+    assert target.frame_percent == 25.0
+    # The ROP's own log is kept; a ROP without one gets a log in the temp folder, appended to.
+    assert target.node.parm("husk_stdout").eval() == own_log
+    rop = FakeRenderRop({"husk_log": 0, "husk_stdout": "", "husk_logappend": 0}, [])
+    path = renders.husk_log_path(rop)
+    assert path.startswith(tempfile.gettempdir()) and rop.parm("husk_stdout").eval() == path
+    assert rop.parm("husk_log").eval() == 1 and rop.parm("husk_logappend").eval() == 1
+
+    # The ETA comes from the rate: 10% in 10 s leaves 90 s of this frame, and 100 s for the next.
+    target = render_target(tmp, [2001, 2002])
+    target.note_output("[12:00:00]   0.0% Lap= 0:00:30.00 Left= 900:00:00", now=100.0)
+    target.note_output("[12:00:10]  10.0% Lap= 0:00:40.00 Left= 0:01:30", now=110.0)
+    assert target.frame_seconds_left == 90.0 and target.frame_seconds == 100.0
+    board = display.Board([target], "header")
+    rows = board.lines(150)
+    assert "  5.0%" in rows[0] and board.eta == 190.0, (rows[0], board.eta)
+    # A lower percent is the next frame: the rate is measured again from there.
+    target.note_output("[12:01:50]   0.0% Lap= 0:02:20.00", now=200.0)
+    assert target.progress_start == (200.0, 0.0) and target.frame_percent == 0.0
+
+
+def test_no_tui_board_prints_one_line_per_change(tmp):
+    """Without the full screen, the board prints one plain line when the progress changes:
+    no cursor moves, which husk's lines tore into a block repeated down the pane."""
+    import io
+    target = render_target(tmp, [1007])
+    board = display.Board([target], "header")
+    output = io.StringIO()
+    saved = sys.stdout
+    sys.stdout = output
+    try:
+        for _ in range(3):
+            board.render()
+        target.note_output("[12:52:31]  12.5% Lap= 0:01:05.50 Left= 0:16:22")
+        board.render()
+        board.render()
+    finally:
+        sys.stdout = saved
+    lines = output.getvalue().splitlines()
+    assert "\033" not in output.getvalue(), repr(output.getvalue())
+    assert len(lines) == 2, lines
+    assert "render 0.0% 1007-1007" in lines[0] and "render 12.5% 1007-1007" in lines[1], lines
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="simmer_test_")
     test_launcher_streams_child_output(tmp)
@@ -282,6 +402,8 @@ def main():
     test_logged_frame_times_with_spaces(tmp)
     test_run_line_says_what_is_skipped_and_left()
     test_rop_queue_lines_hidden_frame_lines_kept()
+    test_husk_progress_reaches_the_target(tmp)
+    test_no_tui_board_prints_one_line_per_change(tmp)
     print("all checks passed")
 
 
@@ -294,6 +416,9 @@ def test_interleave(tmp):
 
         def render(self, frame_range, **kwargs):
             calls.append((self.name, frame_range))
+
+        def parm(self, name):
+            return None
 
     def target(name):
         t = renders.RenderTarget.__new__(renders.RenderTarget)

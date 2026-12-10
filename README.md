@@ -85,7 +85,7 @@ The result is `dist\simmer.exe`; it takes the same flags as `simmer.bat`.
 | `--dry-run` | Print the resolved targets and what is already on disk. Cook nothing. |
 | `--allow-existing` | Cook even when a target already has files on disk. Without it simmer refuses (exit 2), so a finished cache is never replaced by accident. Needed to resume a run. |
 | `--log PATH` | File that gets everything Houdini and the renderer print. Its last lines show under the board. Default: `simmer.log` in the temp folder. |
-| `--no-tui` | No full-screen view: the board redraws in place, mixed with the Houdini output. Used on its own when the output is not a console. |
+| `--no-tui` | No full-screen view: one plain status line each time the progress changes (`19:42:10  render 12.5% 1007-1007  ETA 8m11s (Thu 19:53)`), mixed with the Houdini and husk output. Used on its own when the output is not a console. |
 | `-y` / `--yes` | Launcher only: no pause at the end, so scripts can chain. |
 
 ## Render versions
@@ -118,6 +118,10 @@ left, such as `17:31:05  render  start  18 of 25 on disk, skipped; to do 7: 1011
 A render's first frame is timed from when husk got the job, so it ends in
 `(with scene init)`. The USD Render ROP's own `render frame 1011 (1 of 7)` lines
 only mean queued (all at once, to one husk): they stay in the file, hidden under the board.
+
+A render's bar moves inside a frame too: simmer turns on the ROP's husk Output Log
+(or reads the one already set), prints its lines, and reads husk's `12.5% Lap= ...`
+progress lines (`-V 3a` or higher) for the percent and an ETA from their rate.
 
 ## Files
 

@@ -4,6 +4,9 @@ import fnmatch
 import glob
 import os
 import re
+import tempfile
+import threading
+import time
 
 import hou
 
@@ -15,6 +18,11 @@ VERSION_TOKEN = r"(?<![A-Za-z0-9])%s(?![0-9])"
 
 
 VERSION_DIR = re.compile(r"^v(\d+)$")
+
+
+# husk -V 3a, a few times per frame: "[12:52:47]  12.5% Lap= 0:01:21.80 Left= 0:09:32 Mem= ...".
+# Not its ALF_PROGRESS lines: the ROP prints the same tag for the frames of the range.
+HUSK_PROGRESS = re.compile(r"(\d+(?:\.\d+)?)%\s+Lap=")
 
 
 def is_render_rop(node):
@@ -108,6 +116,37 @@ class RenderTarget(Target):
         self.frame_times = {}
         self.first_wait = None
         self.first_frame = None
+        self.reset_frame_progress()
+
+    def reset_frame_progress(self):
+        # husk's progress through the frame rendering now, and the time and percent it started measuring from.
+        self.frame_percent = 0.0
+        self.progress_start = None
+        self.frame_seconds = None
+        self.frame_seconds_left = None
+
+    def note_output(self, line, now=None):
+        """Read husk's progress through the current frame from one line of its output."""
+        match = HUSK_PROGRESS.search(line)
+        if match is None:
+            return
+        now = time.time() if now is None else now
+        percent = float(match.group(1))
+        # A lower percent is the next frame.
+        if self.progress_start is None or percent < self.frame_percent:
+            self.progress_start = (now, percent)
+        self.frame_percent = percent
+        start_time, start_percent = self.progress_start
+        if now > start_time and percent > start_percent:
+            rate = (percent - start_percent) / (now - start_time)
+            self.frame_seconds = 100.0 / rate
+            self.frame_seconds_left = (100.0 - percent) / rate
+
+    def poll(self, now):
+        gained = Target.poll(self, now)
+        if gained:
+            self.reset_frame_progress()
+        return gained
 
     def exists(self, path):
         # An empty file is a frame that husk opened and never wrote.
@@ -218,10 +257,87 @@ def frames_to_render(frames, paths):
             if not frame_on_disk(p) or os.path.getsize(p) < floor]
 
 
+def husk_log_path(rop):
+    """The file husk writes its output to: the ROP's own Output Log, else one simmer sets in the temp folder.
+
+    Without a log, husk writes to the console hython started with, past any redirect made
+    since (the full screen view's log never got a husk line), so simmer could not read it.
+    None for a ROP without the parms.
+    """
+    log_toggle = rop.parm("husk_log")
+    if log_toggle is None or rop.parm("husk_stdout") is None:
+        return None
+    if log_toggle.eval() and rop.parm("husk_stdout").eval():
+        return rop.parm("husk_stdout").eval()
+    path = os.path.join(tempfile.gettempdir(), "simmer_husk_%d_%s.log" % (os.getpid(), rop.name()))
+    try:
+        log_toggle.set(1)
+        rop.parm("husk_stdout").set(path)
+        # One husk per frame must not overwrite the lines of the one before.
+        if rop.parm("husk_logappend") is not None:
+            rop.parm("husk_logappend").set(1)
+    except Exception as e:
+        # A locked or referenced parm: render without the progress, never fail the render for it.
+        print("  no husk progress: %s" % e)
+        return None
+    return path
+
+
+def follow_lines(path, on_line, stop_event, interval=0.5):
+    """Call on_line for each line written to `path` until stop_event is set, then read the rest.
+
+    Lines end with \\n or a lone \\r (a progress line redrawn in place). Lines of earlier runs
+    (a log appended to) are skipped. A file that shrinks was started again.
+    """
+    try:
+        position = os.path.getsize(path)
+    except OSError:
+        position = 0
+    pending = ""
+    while True:
+        stopping = stop_event.wait(interval)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        if size < position:
+            position = 0
+        if size > position:
+            with open(path, "rb") as handle:
+                handle.seek(position)
+                data = handle.read(size - position)
+            position += len(data)
+            lines = re.split(r"\r\n|\r|\n", pending + data.decode("utf-8", "replace"))
+            pending = lines.pop()
+            for line in lines:
+                on_line(line)
+        if stopping:
+            break
+    if pending:
+        on_line(pending)
+
+
 def render_frames(target, frames):
-    for start, end, step in frame_runs(frames):
-        target.node.render(frame_range=(start, end, step),
-                           verbose=True, output_progress=True)
+    log_path = husk_log_path(target.node)
+    stop_event = threading.Event()
+
+    def show(line):
+        # husk's lines go where simmer prints (the console, or the log of the full screen view).
+        print(line)
+        target.note_output(line)
+
+    follower = None
+    if log_path:
+        follower = threading.Thread(target=follow_lines, args=(log_path, show, stop_event), daemon=True)
+        follower.start()
+    try:
+        for start, end, step in frame_runs(frames):
+            target.node.render(frame_range=(start, end, step),
+                               verbose=True, output_progress=True)
+    finally:
+        stop_event.set()
+        if follower is not None:
+            follower.join(timeout=10.0)
 
 
 def cook_renders(targets, interleave=0):

@@ -108,6 +108,13 @@ def make_bar(fraction, width, colour=CYAN):
     return "%s%s%s%s%s" % (colour, BAR_CELL * filled, DIM, BAR_CELL * (width - filled), RESET)
 
 
+def frames_done(target):
+    """Frames on disk, plus husk's progress through the frame rendering now."""
+    if not target.remaining:
+        return target.done
+    return target.done + getattr(target, "frame_percent", 0.0) / 100.0
+
+
 def frame_range(target):
     """First and last frame of a target, e.g. "981-1028"."""
     if not target.frames:
@@ -134,7 +141,8 @@ class Board(object):
         self.state_path = state_path
         self.previous_elapsed, self.previous_frames = load_previous_run(state_path, header, screen.log_path if screen is not None else None)
         self.state_saved_at = 0.0
-        self.lines_drawn = 0
+        self.last_status = None
+        self.eta = -1.0
         self.tick = 0
         self.vram = (-1.0, -1.0)
         # The filesystem cannot say which target a scheduler is working on
@@ -211,8 +219,13 @@ class Board(object):
         eta = remaining * time_spent / frames_timed if frames_timed else -1.0
         # Per target, from each target's own frame-time trend; the total is when the last one ends.
         finishes = finish_times(self.targets, now, self.last_progress_at, self.parallel)
+        # No frame landed yet: husk's rate through the frame rendering now.
+        for target in self.targets:
+            if finishes.get(target) is None and getattr(target, "frame_seconds_left", None) is not None:
+                finishes[target] = target.frame_seconds_left + (target.remaining - 1) * target.frame_seconds
         if remaining and all(seconds is not None for seconds in finishes.values()):
             eta = max(finishes.values())
+        self.eta = eta
 
         # The rest of the row after the bar: "  100.0%  1001-1075  took 1h02m" at most.
         bar_width = max(10, min(48, width - self.name_width - 62))
@@ -239,14 +252,15 @@ class Board(object):
                 mark, colour = CYAN + spinner + RESET, CYAN
             else:
                 mark, colour = " ", CYAN
-            rows.append(self._row(mark, target.name, target.done, target.total, counts.pop(0), extra,
+            rows.append(self._row(mark, target.name, frames_done(target), target.total, counts.pop(0), extra,
                                   bar_width, colour))
 
         rows.append("  " + DIM + "─" * (self.name_width + bar_width + 20) + RESET)
         # The total row always spins: the sign that simmer is alive even while
         # a target renders its first frame and writes nothing.
         total_mark = GREEN + DONE_MARK + RESET if done_total >= grand_total else spinner
-        rows.append(self._row(total_mark, "TOTAL", done_total, grand_total, counts.pop(0), "", bar_width,
+        rows.append(self._row(total_mark, "TOTAL", sum(frames_done(target) for target in self.targets), grand_total,
+                              counts.pop(0), "", bar_width,
                               GREEN if done_total >= grand_total else CYAN, bold=True))
 
         ram_used, ram_total = get_ram_gb()
@@ -290,17 +304,19 @@ class Board(object):
         if self.screen is not None:
             self.screen.draw(self.header, self.lines(self.screen.size().columns - 1), self.live_line())
         else:
-            columns = os.get_terminal_size().columns if sys.stdout.isatty() else 120
-            lines = [""] + self.lines(columns - 1) + [""]
-            out = []
-            if self.lines_drawn:
-                out.append("\033[%dA" % self.lines_drawn)
-            for line in lines:
-                out.append("\r\033[2K" + line + "\n")
-            sys.stdout.write("".join(out))
-            sys.stdout.flush()
-            self.lines_drawn = len(lines)
+            # One plain line per change. A block redrawn in place with cursor moves
+            # is torn by husk's lines between redraws, and is junk in a log file.
+            self.lines(119)
+            status = self.status_line()
+            if status != self.last_status:
+                self.last_status = status
+                print("%s  %s  %s" % (time.strftime("%H:%M:%S"), status, fmt_eta(self.eta)))
         self.tick += 1
+
+    def status_line(self):
+        """'render 12.5% 1007-1007': each target's progress, without the clock, so it changes only with the work."""
+        return "   ".join("%s %.1f%% %s" % (target.name, 100.0 * frames_done(target) / max(1, target.total),
+                                           frame_range(target)) for target in self.targets)
 
 
 class Screen(object):

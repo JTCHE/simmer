@@ -143,8 +143,8 @@ def main(argv):
         # overrides made only in memory would never reach them.
         print("  overrides saved to %s" % save_override_copy(args.hip))
 
-    # Full screen when a person watches the console; the old in-place block
-    # when the output goes to a pipe or a file.
+    # Full screen when a person watches the console; one plain status line per change
+    # with --no-tui, or when the output goes to a pipe or a file.
     screen = None
     if sys.stdout.isatty() and not args.no_tui:
         screen = Screen(args.log or os.path.join(tempfile.gettempdir(), "simmer.log"))
