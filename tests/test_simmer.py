@@ -221,8 +221,45 @@ def test_checkpoint_resume_pick(tmp):
     assert checkpoints.pick_checkpoint(found, 977, 1008) is None
 
 
+def test_launcher_streams_child_output(tmp):
+    """A farm worker sends simmer.exe's output to a file, not a console: a line of
+    the child (hython, and husk under it) must land in that file while the child
+    still runs, and the launcher's own line must come before it, not at exit."""
+    import subprocess
+    bundle = os.path.join(tmp, "fake_bundle")
+    os.makedirs(bundle)
+    release = os.path.join(tmp, "release_child")
+    # The fake hython prints without a flush, as husk's Python stats callback does.
+    with open(os.path.join(bundle, "simmer.py"), "w") as handle:
+        handle.write("import os, time\nprint('child line')\n"
+                     "while not os.path.exists(%r):\n    time.sleep(0.1)\n" % release)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = ("import sys\nsys.path.insert(0, %r)\nimport simmer_exe\n"
+            "simmer_exe.bundle_folder = lambda: %r\nsys.exit(simmer_exe.main(['-y']))" % (root, bundle))
+    environment = dict(os.environ, HYTHON=sys.executable)
+    environment.pop("PYTHONUNBUFFERED", None)
+    log = os.path.join(tmp, "launcher.log")
+    with open(log, "w") as output:
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=output, stderr=subprocess.STDOUT,
+                                 env=environment)
+    text = ""
+    try:
+        deadline = time.time() + 30
+        while "child line" not in text and child.poll() is None and time.time() < deadline:
+            time.sleep(0.1)
+            with open(log, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        assert child.poll() is None, "child exited before the check: %r" % text
+        assert "child line" in text, "child line not in the log while the child runs: %r" % text
+        assert text.index("Houdini:") < text.index("child line"), text
+    finally:
+        open(release, "w").close()
+        child.wait(timeout=30)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="simmer_test_")
+    test_launcher_streams_child_output(tmp)
     test_ordered_top_children_skips_unwired()
     test_upstream_wedges_finds_wedge_above_fetch()
     test_cook_rops_restores_load(tmp)

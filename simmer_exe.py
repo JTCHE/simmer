@@ -71,6 +71,8 @@ def find_hython(savedVersion):
 
 
 def main(argv):
+    # A farm worker sends this output to a file, where Python holds lines until exit.
+    sys.stdout.reconfigure(line_buffering=True)
     skipPause = any(argument in ("-y", "--yes") for argument in argv)
     simmerArgs = [argument for argument in argv if argument not in ("-y", "--yes")]
     hip = simmerArgs[simmerArgs.index("--hip") + 1] if "--hip" in simmerArgs[:-1] else None
@@ -82,7 +84,9 @@ def main(argv):
         print("Houdini: %s (%s)" % (hython, why))
         os.system("title simmer")
         script = os.path.join(bundle_folder(), "simmer.py")
-        exitCode = subprocess.call([hython, script] + simmerArgs)
+        # Every Python under it (simmer.py, husk's Karma stats callback) then writes each line at once.
+        exitCode = subprocess.call([hython, script] + simmerArgs,
+                                   env=dict(os.environ, PYTHONUNBUFFERED="1"))
         print("\n  Done." if exitCode == 0 else "\n  FAILED with exit code %d." % exitCode)
     if not skipPause:
         input("Press Enter to close.")

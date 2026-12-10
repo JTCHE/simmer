@@ -58,7 +58,7 @@ def main(argv):
     enable_vt_mode()
     suppress_crash_dialogs()
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
 
