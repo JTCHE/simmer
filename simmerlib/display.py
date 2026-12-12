@@ -427,6 +427,9 @@ class Screen(object):
             return
         import msvcrt
         handle = msvcrt.get_osfhandle(fd)
+        # Python opens files non-inheritable: a child given this handle gets a dead stdout,
+        # and husk then never opens its Output Log (0 bytes for a whole render).
+        os.set_handle_inheritable(handle, True)
         for std in (-11, -12):  # stdout, stderr
             ctypes.windll.kernel32.SetStdHandle(std, handle)
 

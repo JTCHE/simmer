@@ -473,6 +473,7 @@ def main():
     test_logged_frame_times_with_spaces(tmp)
     test_run_line_says_what_is_skipped_and_left()
     test_rop_queue_lines_hidden_frame_lines_kept()
+    test_std_handles_given_to_children_are_inheritable()
     test_husk_progress_reaches_the_target(tmp)
     test_no_tui_board_prints_one_line_per_change(tmp)
     test_frame_label_one_number_for_one_frame(tmp)
@@ -699,6 +700,25 @@ def test_rop_queue_lines_hidden_frame_lines_kept():
     first = types.SimpleNamespace(name="render", last_frame_time=2900.0, queues_all_frames=True)
     assert display.frame_line(first, 1011, first_of_run=True).endswith("frame 1011  48m20s  (with scene init)")
     assert not display.frame_line(first, 1013).endswith(")")
+
+
+def test_std_handles_given_to_children_are_inheritable():
+    if os.name != "nt":
+        return
+    import ctypes
+    import msvcrt
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetStdHandle.restype = ctypes.c_void_p
+    kernel32.SetStdHandle.argtypes = (ctypes.c_ulong, ctypes.c_void_p)
+    saved = [kernel32.GetStdHandle(std) for std in (-11, -12)]
+    with tempfile.TemporaryFile() as log:
+        try:
+            display.Screen._set_std_handles(log.fileno())
+            # A non-inheritable handle reaches husk dead: its Output Log stays at 0 bytes.
+            assert os.get_handle_inheritable(msvcrt.get_osfhandle(log.fileno()))
+        finally:
+            for std, handle in zip((-11, -12), saved):
+                kernel32.SetStdHandle(std, handle)
 
 
 if __name__ == "__main__":
